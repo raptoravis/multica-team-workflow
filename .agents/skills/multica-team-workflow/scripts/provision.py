@@ -3,6 +3,7 @@
 import argparse
 import json
 from pathlib import Path
+from sys import platform
 from tempfile import TemporaryDirectory
 
 from setup_workflow import INACTIVE, matches_scope
@@ -17,6 +18,10 @@ WORKSPACE_ACCESS = object()
 # Same managed execution defaults as best-practices:scripts/multica-sync/agent_args.py.
 CODEX_ARGS = ["-c", 'sandbox_mode="danger-full-access"', "-c", 'approval_policy="never"']
 
+# Unattended intake cannot confirm elevated Windows sandbox setup (WinError 1223).
+# Select the backend only. Leave filesystem, network and approval policies to Codex.
+ISSUEBOT_WINDOWS_ARGS = ["-c", "features.prefer_mxc=true", "-c", 'windows.sandbox="unelevated"']
+
 
 def arguments(value):
     if value is not None and (not isinstance(value, list) or any(not isinstance(x, str) for x in value)):
@@ -29,9 +34,13 @@ def runtime_arguments(node, current, runtime_id):
     # Chat input can come from a group. Do not grant the coding workers'
     # full-access Codex defaults to the intake agent.
     if node.get("role") == "Issuebot":
-        if current and current.get("runtime_id") != runtime_id and existing:
-            raise ValueError("Check Issuebot custom_args before switching Runtime")
-        return existing
+        if existing and existing != ISSUEBOT_WINDOWS_ARGS:
+            if current.get("runtime_id") != runtime_id:
+                raise ValueError("Check Issuebot custom_args before switching Runtime")
+            return existing
+        if node["engine"] == "codex" and platform == "win32":
+            return list(ISSUEBOT_WINDOWS_ARGS)
+        return []
     if node.get("engine_switch_source") and node["engine"] != "codex" and existing == CODEX_ARGS:
         return []  # Retry an incomplete runtime switch even after runtime_id changed.
     switching = bool(current and node.get("engine_switch_source") and current.get("runtime_id") != runtime_id)

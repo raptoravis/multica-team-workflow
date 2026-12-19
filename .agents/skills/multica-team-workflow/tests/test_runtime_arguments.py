@@ -10,6 +10,64 @@ import provision
 
 
 class RuntimeArguments(unittest.TestCase):
+    def test_issuebot_windows_backend_only_and_managed_switches(self):
+        node = dict(role="Issuebot", engine="codex")
+        expected = ["-c", "features.prefer_mxc=true", "-c", 'windows.sandbox="unelevated"']
+        with patch.object(provision, "platform", "win32"):
+            for current in (None, dict(runtime_id="r", custom_args=[]),
+                            dict(runtime_id="r", custom_args=expected)):
+                self.assertEqual(provision.runtime_arguments(node, current, "r"), expected)
+            managed = dict(runtime_id="r", custom_args=expected)
+            self.assertEqual(provision.runtime_arguments(node, managed, "next"), expected)
+            other = dict(node, engine="claude")
+            self.assertEqual(provision.runtime_arguments(other, None, "next"), [])
+            self.assertEqual(provision.runtime_arguments(other, managed, "next"), [])
+            self.assertEqual(provision.runtime_arguments(other, managed, "r"), [])
+            manual = dict(runtime_id="r", custom_args=["-c", 'windows.sandbox="elevated"'])
+            self.assertEqual(provision.runtime_arguments(node, manual, "r"), manual["custom_args"])
+            with self.assertRaisesRegex(ValueError, "Issuebot custom_args"):
+                provision.runtime_arguments(node, manual, "next")
+        for host in ("linux", "darwin"):
+            with patch.object(provision, "platform", host):
+                self.assertEqual(provision.runtime_arguments(node, None, "r"), [])
+
+    def test_issuebot_legacy_upgrade_preview_apply_and_readback(self):
+        text = "节点 `Issue-alice` Project `p`"
+        node = dict(role="Issuebot", agent_name="Issue-alice", agent_id="a", engine="codex",
+                    preview_instructions=text)
+        config = dict(project="p", owner="me", installation_mode="admin", agents=[node])
+        agent = dict(id="a", name="Issue-alice", owner_id="me", runtime_id="r", status="idle",
+                     max_concurrent_tasks=1, instructions=text, permission_mode="private", custom_args=[])
+        updates = []
+
+        def remote(*args):
+            if args[:2] == ("agent", "list"):
+                return [copy.deepcopy(agent)]
+            if args[:2] == ("runtime", "list"):
+                return [dict(id="r", provider="codex", owner_id="me")]
+            if args[:2] == ("agent", "get"):
+                return copy.deepcopy(agent)
+            if args[:3] == ("agent", "update", "a"):
+                updates.append(json.loads(args[args.index("--custom-args") + 1]))
+                if len(updates) > 1:
+                    agent["custom_args"] = updates[-1]
+                return copy.deepcopy(agent)
+            raise AssertionError(args)
+
+        def register(apply):
+            provision.register(config, {"Issue-alice": "r"}, apply, owner="me")
+
+        with patch.object(provision, "platform", "win32"), patch.object(provision, "cli", side_effect=remote), \
+                patch.object(provision, "issues", return_value=[]):
+            register(False)
+            self.assertEqual(updates, [])
+            self.assertEqual(node["custom_args"], provision.ISSUEBOT_WINDOWS_ARGS)
+            with self.assertRaisesRegex(ValueError, "read-back verification"):
+                register(True)
+            register(True)
+            register(True)
+            self.assertEqual(updates, [provision.ISSUEBOT_WINDOWS_ARGS] * 2)
+
     def test_concurrency_readback_rejects_ignored_or_missing_value(self):
         agent = dict(id="a", name="Dev", runtime_id="r", owner_id="me")
         for saved in (agent, dict(agent, max_concurrent_tasks=1), dict(agent, max_concurrent_tasks=True)):
