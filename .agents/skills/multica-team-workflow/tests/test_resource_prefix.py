@@ -16,6 +16,14 @@ class Prefix(unittest.TestCase):
             self.assertTrue(title.startswith("mtw:"))
             self.assertIn("mtw-" + title[4:], known_titles(lane, "p"))
 
+    def test_previous_automation_titles_remain_recognized(self):
+        for lane, old in (("scan", "Scanbot功能扫描自动化"), ("test", "Testbot测试自动化"), ("ci", "CI失败修复自动化")):
+            with self.subTest(lane=lane):
+                names = known_titles(lane, "p")
+                self.assertIn("mtw:" + old, names)
+                self.assertIn("mtw-" + old, names)
+                self.assertEqual(old in names, lane == "scan")
+
     def test_workflow_rename_keeps_id_and_can_resume_lost_response(self):
         with tempfile.TemporaryDirectory() as d:
             home = Path(d).resolve()

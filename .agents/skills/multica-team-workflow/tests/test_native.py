@@ -137,7 +137,7 @@ class NativeInstallation(unittest.TestCase):
             return {"autopilots":copy.deepcopy(list(self.autos.values()))}
         if a[:2]==("autopilot","create"):
             title=a[a.index("--title")+1]
-            ap_id = {"mtw:Dispatchbot派发QA":"qa-ap", "mtw:Dispatchbot派发Dev":"native-ap", "mtw:Scanbot功能扫描自动化":"scan-ap", "mtw:CI失败修复自动化":"ci-ap"}[title]
+            ap_id = {"mtw:Dispatchbot派发QA":"qa-ap", "mtw:Dispatchbot派发Dev":"native-ap", "mtw:Scanbot功能扫描":"scan-ap", "mtw:CI失败Dev修复":"ci-ap"}[title]
             ap=dict(id=ap_id,title=title,project_id=a[a.index("--project")+1],assignee_id=a[a.index("--agent")+1],description=a[a.index("--description")+1],execution_mode="run_only",status="active",created_by_id=self.user["id"],created_by_type="member")
             self.autos[ap["id"]] = ap
             self.triggers[ap["id"]] = []
@@ -563,7 +563,7 @@ class NativeInstallation(unittest.TestCase):
         self.assertEqual(team["ci_autopilot"], "ci-ap")
         self.assertEqual({k:self.autos[k] for k in before}, before)
         rule = self.autos["ci-ap"]
-        self.assertEqual(rule["title"], "mtw:CI失败修复自动化")
+        self.assertEqual(rule["title"], "mtw:CI失败Dev修复")
         self.assertEqual(rule["assignee_id"], "dispatch")
         self.assertEqual(rule["execution_mode"], "run_only")
         self.assertIn("MTW_NATIVE_CI_REPAIR " + scope_digest(team), rule["description"])
@@ -613,7 +613,9 @@ class NativeInstallation(unittest.TestCase):
         agent = self.remote("agent", "get", team["issuebot"])
         self.assertTrue(setup.matches_scope(team, agent, "issue"))
         self.assertEqual(agent["permission_mode"], "private")
-        self.assertFalse(agent["custom_args"])
+        expected = provision.ISSUEBOT_WINDOWS_ARGS if sys.platform == "win32" else []
+        self.assertEqual(agent["custom_args"], expected)
+        self.assertEqual(intake["custom_args"], expected)
         self.assertEqual(agent["model"], state["agents"][0]["model"])
         self.assertEqual(agent["max_concurrent_tasks"], 3)
         self.assertEqual(state["issue_concurrency"], 3)
@@ -650,7 +652,7 @@ class NativeInstallation(unittest.TestCase):
         self.assertEqual(issue["max_concurrent_tasks"], 5)
         self.assertTrue(provision.can_invoke(issue,"new-member"))
         self.assertEqual(provision.permission_targets(issue), {("workspace",None)})
-        self.assertFalse(issue["custom_args"])
+        self.assertEqual(issue["custom_args"], provision.ISSUEBOT_WINDOWS_ARGS if sys.platform == "win32" else [])
         self.assertEqual(before, [a for a in self.agents if a["id"]!="issuebot"])
         self.args.issue_workspace = False
         self.args.issue_concurrency = None
@@ -1185,7 +1187,7 @@ class NativeInstallation(unittest.TestCase):
         self.install()
         self.assertEqual(self.autos["qa-ap"]["title"],"mtw:Dispatchbot派发QA")
         self.assertEqual(self.autos["native-ap"]["title"],"mtw:Dispatchbot派发Dev")
-        self.assertEqual(self.autos["scan-ap"]["title"],"mtw:Scanbot功能扫描自动化")
+        self.assertEqual(self.autos["scan-ap"]["title"],"mtw:Scanbot功能扫描")
         before=copy.deepcopy(self.autos)
         self.install()
         self.assertEqual(before,self.autos)
@@ -1220,13 +1222,16 @@ class NativeInstallation(unittest.TestCase):
         self.install()
         self.assertFalse(any(a[:2] in (("autopilot","create"),("autopilot","update")) for a in self.calls))
 
-    def test_previous_dispatch_titles_migrate_in_place(self):
+    def test_previous_autopilot_titles_migrate_in_place(self):
         self.install()
         expected = copy.deepcopy(self.autos)
         triggers = copy.deepcopy(self.triggers)
         path = self.home / "resources.json"
         ledger = json.loads(path.read_text(encoding="utf-8"))
-        old_titles = {"native-ap": "mtw:派发Devbot自动化", "qa-ap": "mtw:派发QAbot自动化"}
+        old_titles = {
+            "native-ap": "mtw:派发Devbot自动化", "qa-ap": "mtw:派发QAbot自动化",
+            "scan-ap": "mtw:Scanbot功能扫描自动化", "ci-ap": "mtw:CI失败修复自动化",
+        }
         for ap_id, title in old_titles.items():
             record = next(e for e in ledger["created"] if e["id"] == ap_id)
             record["name"] = self.autos[ap_id]["title"] = title

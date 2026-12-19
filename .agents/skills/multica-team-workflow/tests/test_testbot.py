@@ -530,7 +530,7 @@ class TestbotNativeProvisionAndDispatchTest(unittest.TestCase):
         self.assertTrue(setup.matches_scope(self.team, test_remote, "test"))
 
         test_ap = self.autos[state["test_autopilot_id"]]
-        self.assertEqual(test_ap["title"], "mtw:Testbot测试自动化")
+        self.assertEqual(test_ap["title"], "mtw:Testbot测试")
         self.assertEqual(test_ap["assignee_id"], "testbot")
         self.assertEqual(self.triggers[test_ap["id"]][0]["cron_expression"], "13,43 * * * *")
 
