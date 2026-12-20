@@ -14,7 +14,7 @@ SOURCE = Path(__file__).resolve().parents[1]
 
 def _files(root):
     result = {}
-    for folder, pattern in (("scripts", "*.py"), ("templates", "*.tmpl")):
+    for folder, pattern in (("scripts", "*.py"), ("scripts", "*.mjs"), ("templates", "*.tmpl")):
         for path in sorted((root / folder).glob(pattern)):
             if path.resolve() != path or not path.is_file():
                 raise ValueError(f"Redirected runtime source: {path}")
@@ -89,7 +89,7 @@ def runtime_scripts(home, *, apply, source=SOURCE):
                 [sys.executable, "-I", "-B", "-c",
                  "import sys; sys.path.insert(0,sys.argv[1]); "
                  "import native_dispatch,native_verify,feature_catalog,playwright_agents,"
-                 "dispatch_runtime,check_runtime,dev_checks,model_trial", str(stage / "scripts")],
+                 "dispatch_runtime,check_runtime,dev_checks,model_trial,finding_intake", str(stage / "scripts")],
                 check=True, timeout=30, capture_output=True,
             )
             try:

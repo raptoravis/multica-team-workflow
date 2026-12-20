@@ -1,0 +1,211 @@
+import copy
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import test_workflow_access as fixture
+from native_contract import BOT_PAUSE_PREFIX, scope_digest
+from setup_workflow import scope_marker, WORKFLOW_VERSION
+from shared_cleanup import RECEIPT
+
+
+class SharedCleanup(unittest.TestCase):
+    call = fixture.SharedAccess.call
+    apply = fixture.SharedAccess.apply
+
+    def setUp(self):
+        fixture.SharedAccess.setUp(self)
+        self.cfg = dict(self.config, repository="github.com/org/repo", branch="dev", workflow_version=WORKFLOW_VERSION)
+        scope = scope_digest(self.cfg)
+        self.ctrl["metadata"]["mtw_native_scope"] = scope
+        self.ctrl["description"] = fixture.control_description(scope)
+        self.rule.update(description=f"MTW_NATIVE_DISPATCH {scope} pass", assignee_id="dispatch")
+        self.bound = True
+        self.fail_delete = False
+        self.rules = {self.rule["id"]:self.rule}
+        self.issue = dict(id="task", project_id="p", metadata={}, status="todo", assignee_id=None)
+        self.nodes = {}
+        self.add_node("dispatch", "installer", "dispatch")
+        self.add_node("qa", "bob", "qa")
+        self.add_node("dev", "user", "dev")
+        self.add_node("other", "bob", "dev", project="q")
+        self.add_node("private", "bob", "dev", branch="other")
+        self.views = {"business":dict(id="business", owner_id="installer", scope_id="p", scope_type="project",
+                                      workspace_id="ws", visibility="workspace", name="mtw:业务看板",
+                                      query={"labelFilters":["qa","ctrl"], "negatedFilters":["label"]})}
+        self.apply("set-password")
+        self.actor = "bob"
+        self.writes.clear()
+        self.mock.reset_mock()
+
+    def add_node(self, aid, owner, role, **kwargs):
+        name = "mtw:" + role + "-" + owner
+        marker = "MTW_NATIVE_DISPATCHER 1" if role == "dispatch" else "MTW_NATIVE_WORKER 1"
+        self.nodes[aid] = dict(id=aid, name=name, owner_id=owner, workspace_id="ws", runtime_id="r",
+                               instructions=marker + "\n" + scope_marker(dict(self.cfg, **kwargs), name, role),
+                               status="idle")
+
+    def api(self, *cmd, **kw):
+        if cmd[:2] == ("agent", "list"):
+            return copy.deepcopy([a for a in self.nodes.values() if not a.get("archived_at") or "--include-archived" in cmd])
+        if cmd[:2] == ("agent", "get"):
+            return copy.deepcopy(self.nodes[cmd[2]])
+        if cmd[:2] in (("agent","tasks"), ("issue","runs"), ("autopilot","runs")):
+            return {"runs":[]} if cmd[0] == "autopilot" else []
+        if cmd[:2] == ("issue","list"):
+            return dict(issues=([self.ctrl] if self.ctrl else [])+[self.issue], has_more=False)
+        if cmd[:2] == ("view", "list"):
+            return list(self.views.values())
+        if cmd[:2] == ("label", "list"):
+            return [dict(id="ctrl", name="mtw:type:dispatch-control"), dict(id="qa", name="mtw:type:qa-session")]
+        if cmd[:2] == ("view","get"):
+            return self.views[cmd[2]]
+        if cmd[:2] == ("autopilot","list"):
+            return dict(autopilots=list(self.rules.values()))
+        if cmd[:2] == ("workflow","list"):
+            return [self.flow] if self.flow else []
+        if cmd[:3] == ("project","workflow","get") and not self.bound:
+            return dict(uses_default=True)
+        if cmd[:3] == ("project","workflow","set") and "--dry-run" in cmd:
+            return {}
+        if cmd[:2] == ("agent","archive"):
+            self.nodes[cmd[2]].update(archived_at="now", status="archived")
+        elif cmd[:3] == ("issue","metadata","set"):
+            self.ctrl["metadata"][cmd[5]] = cmd[-1]
+        elif cmd[:2] == ("view","delete"):
+            del self.views[cmd[2]]
+        elif cmd[:2] == ("autopilot","delete"):
+            del self.rules[cmd[2]]
+        elif cmd[:3] == ("project","workflow","set"):
+            self.bound = False
+            self.flow["project_ids"] = []
+        elif cmd[:2] == ("workflow","delete"):
+            if self.fail_delete:
+                raise RuntimeError("lost connection")
+            self.flow = None
+        elif cmd[:2] == ("issue","delete"):
+            self.assertEqual(cmd[2], "ctrl")
+            self.ctrl = None
+        else:
+            return fixture.SharedAccess.api(self, *cmd, **kw)
+        self.writes.append((cmd, None))
+        return {}
+
+    def test_member_selection_is_explicit_and_preview_never_changes_state(self):
+        for options in ({}, dict(whole_workflow=True, target_user="bob"), dict(target_user="unknown")):
+            with self.assertRaises(ValueError):
+                self.call("cleanup", **options)
+        preview = self.call("cleanup", target_user="self")
+        self.assertEqual([n["id"] for n in preview["changes"]["archive"]], ["qa"])
+        self.assertTrue(preview["requires_password"])
+        with self.assertRaises(ValueError):
+            self.call("cleanup", target_user="user", apply=True, confirm=preview["confirm"])
+        self.assertFalse(self.writes)
+        self.mock.assert_not_called()
+
+    def test_self_and_other_member_do_not_remove_workflow(self):
+        self.apply("cleanup", target_user="self")
+        self.assertTrue(self.nodes["qa"]["archived_at"])
+        self.assertEqual(self.ctrl["metadata"][BOT_PAUSE_PREFIX+"qa"], "paused")
+        self.assertFalse(self.nodes["dev"].get("archived_at"))
+        self.apply("cleanup", target_user="user")
+        self.assertTrue(self.nodes["dev"]["archived_at"])
+        for key in ("dispatch", "private", "other"):
+            self.assertFalse(self.nodes[key].get("archived_at"))
+        self.assertTrue(self.bound and self.views and self.rules)
+        self.assertEqual(self.mock.call_count, 2)
+
+    def test_fresh_password_required_even_for_owner_or_manager(self):
+        self.apply("takeover")
+        self.mock.return_value = fixture.OTHER
+        self.writes.clear()
+        for actor in ("installer", "bob", "carol"):
+            self.actor = actor
+            with self.assertRaisesRegex(ValueError, "密码不正确"):
+                self.apply("cleanup", whole_workflow=True)
+        self.actor = "user"
+        with self.assertRaises(ValueError):
+            self.apply("cleanup", target_user="self")
+        self.assertFalse(self.writes)
+
+    def test_password_rotation_or_role_revocation_during_input_aborts(self):
+        def demote(prompt):
+            self.roles["bob"] = "member"
+            return fixture.SECRET
+        self.mock.side_effect = demote
+        with self.assertRaises(ValueError):
+            self.apply("cleanup", target_user="user")
+        self.roles["bob"] = "admin"
+
+        def invalidate(prompt):
+            self.comments["2"]["revision"] += 1
+            return fixture.SECRET
+        self.mock.side_effect = invalidate
+        with self.assertRaises(ValueError):
+            self.apply("cleanup", whole_workflow=True)
+        self.assertFalse(self.writes)
+
+    def test_cleanup_after_delegated_rotation_requires_latest_password(self):
+        self.mock.side_effect = [fixture.SECRET, fixture.OTHER, fixture.OTHER]
+        self.apply("change-password")
+        self.mock.side_effect = None
+        self.actor = "carol"
+        with self.assertRaisesRegex(ValueError, "密码不正确"):
+            self.apply("cleanup", target_user="bob")
+        self.mock.return_value = fixture.OTHER
+        self.apply("cleanup", target_user="bob")
+        self.assertTrue(self.nodes["qa"]["archived_at"])
+        self.apply("cleanup", whole_workflow=True)
+        self.assertFalse(self.bound)
+
+    def test_no_cleanup_after_revocation(self):
+        self.actor = "installer"
+        self.apply("revoke")
+        self.writes.clear()
+        with self.assertRaisesRegex(ValueError, "尚未设置"):
+            self.call("cleanup", target_user="user")
+        self.assertFalse(self.writes)
+
+    def test_state_change_and_inflight_work_abort_before_writes(self):
+        preview = self.call("cleanup", whole_workflow=True)
+        self.nodes["dev"]["status"] = "working"
+        with self.assertRaises(ValueError):
+            self.call("cleanup", whole_workflow=True, apply=True, confirm=preview["confirm"])
+        self.nodes["dev"]["status"] = "idle"
+        self.issue["assignee_id"] = "dev"
+        with self.assertRaises(ValueError):
+            self.apply("cleanup", target_user="user")
+        self.issue["assignee_id"] = None
+        self.views["business"]["query"] = {}
+        with self.assertRaises(ValueError):
+            self.apply("cleanup", whole_workflow=True)
+        self.assertFalse(self.writes)
+
+    def test_whole_uninstall_preserves_business_issues_other_projects_and_accounts(self):
+        self.apply("cleanup", whole_workflow=True)
+        self.assertFalse(self.bound or self.flow or self.ctrl or self.views or self.rules)
+        self.assertEqual(self.issue["id"], "task")
+        self.assertEqual({i for i,n in self.nodes.items() if n.get("archived_at")}, {"dev", "qa", "dispatch"})
+        self.assertEqual(self.writes[-1][0][:3], ("issue","delete","ctrl"))
+        self.assertFalse(any(cmd[0] in ("user","workspace","label") for cmd,_ in self.writes))
+
+    def test_partial_uninstall_requires_password_and_signed_receipt_to_resume(self):
+        self.fail_delete = True
+        with self.assertRaises(RuntimeError):
+            self.apply("cleanup", whole_workflow=True)
+        self.assertFalse(self.bound)
+        receipt = self.ctrl["metadata"][RECEIPT]
+        self.ctrl["metadata"][RECEIPT] = receipt.replace('"workflow":"w"', '"workflow":"foreign"')
+        with self.assertRaises(ValueError):
+            self.apply("cleanup", whole_workflow=True)
+        self.ctrl["metadata"][RECEIPT] = receipt
+        self.fail_delete = False
+        self.mock.return_value = fixture.OTHER
+        with self.assertRaises(ValueError):
+            self.apply("cleanup", whole_workflow=True)
+        self.mock.return_value = fixture.SECRET
+        result = self.apply("cleanup", whole_workflow=True)
+        self.assertEqual(result["cleanup"]["kind"], "finish")
+        self.assertFalse(self.flow or self.ctrl)
+

@@ -1,0 +1,163 @@
+"""Advisory workflow diagnostics and local intervention history."""
+from datetime import timedelta
+import json
+import subprocess
+from pathlib import Path
+
+from general_quality import closed, labels, time_of
+from multica_api import load, parallel_reads
+from native_contract import CONTROL_LABEL, scope_digest
+from resources import save
+
+ACTIVE = {"queued", "dispatched", "running", "waiting_local_directory"}
+ALERTS = {
+    "run_stalled": "核实执行节点、最近日志及当前票据，不重复启动",
+    "no_active_run": "核对是否等待交接、人工处理或调度窗口",
+    "parallel_runs": "核对并发 Run 是否重复处理同一工单",
+    "rework": "复核退回原因、验收标准和候选版本",
+    "paused": "核对管理员暂停与工作窗口",
+    "no_capacity": "核对配置的执行池、Runtime 和额度",
+    "heartbeat_stale": "核对最近调度 Run 与 CONTROL 心跳",
+    "repeated_failures": "检查连续失败的运行日志和额度",
+    "no_dispatch": "核对标签、来源、前置依赖与节点授权",
+}
+
+
+def read_history(home, state):
+    path = Path(home) / "general-history.json"
+    if not path.exists():
+        return {}
+    if path.is_symlink() or path.resolve() != path.absolute():
+        raise ValueError("Generalbot 历史文件路径异常")
+    data = load(path)
+    if data["scope"] != scope_digest(state) or data["control"] != state["control_issue"]:
+        raise ValueError("Generalbot 历史范围不符")
+    return data
+
+
+def store_history(home, state, history):
+    save(Path(home) / "general-history.json", dict(history, scope=scope_digest(state), control=state["control_issue"]))
+
+
+def collect_runs(state, data, history, api, now, issue=None):
+    jobs = {}
+    tracked = history.get("interventions", {})
+    candidates = []
+    for row in data["issues"]:
+        if closed(row) or CONTROL_LABEL in labels(row):
+            continue
+        changed = time_of(row.get("last_activity_at") or row["updated_at"])
+        pending = row["id"] in tracked or "mtw:need-human" in labels(row)
+        if row["identifier"] == issue or pending or row["status"] in ("in_progress", "in_review"):
+            candidates.append((row["identifier"] != issue, not pending, changed, row["id"]))
+    # Rotate through large queues so a long-lived wait does not starve later issues.
+    ordered = sorted(candidates)
+    if len(ordered) > 20 and not issue:
+        start = (int(now.timestamp()) // 1800 * 20) % len(ordered)
+        ordered = ordered[start:] + ordered[:start]
+    for _, _, _, iid in ordered[:20]:
+        jobs[iid] = lambda key=iid: api("issue", "runs", key)
+    for rule in data["rules"]["autopilots"]:
+        if (rule.get("project_id") == state["project"] and rule.get("last_run_status") == "failed"
+                and rule["id"] in {v for k, v in state.items() if k.endswith("autopilot_id")}):
+            jobs[rule["id"]] = lambda rid=rule["id"]: api("autopilot", "runs", rid, "--limit", "3")["runs"]
+
+    def safe(read):
+        try:
+            return read()
+        except (OSError, RuntimeError, KeyError, ValueError, TimeoutError, subprocess.TimeoutExpired):
+            return None
+
+    return parallel_reads({k: lambda fn=v: safe(fn) for k, v in jobs.items()}), max(0, len(candidates) - 20)
+
+
+def diagnose(state, data, history, now):
+    control = data["control"].get("metadata") or {}
+    runs = data.get("runs", {})
+    alerts, tracked, events = [], dict(history.get("interventions", {})), []
+    workers = {aid for role in ("dev", "review", "qa", "verify") for aid in state[role]}
+
+    def warn(key, code):
+        alerts.append(dict(target=key, code=code, action=ALERTS[code]))
+
+    for lane, minutes in (("dev", 15), ("qa", 90), ("ci", 60)):
+        rid = state.get("autopilot_id" if lane == "dev" else lane + "_autopilot_id")
+        rule = next((r for r in data["rules"]["autopilots"] if r["id"] == rid), {})
+        if rule.get("status") != "active":
+            continue
+        prefix = "mtw_native_" + ("" if lane == "dev" else lane + "_")
+        heartbeat = control.get(prefix + "heartbeat")
+        if ((heartbeat and now - time_of(heartbeat) > timedelta(minutes=minutes))
+                or (not heartbeat and rule.get("last_run_status") == "completed")):
+            warn(lane, "heartbeat_stale")
+        if len(runs.get(rid) or []) >= 3 and all(r["status"] == "failed" for r in runs[rid][:3]):
+            warn(lane, "repeated_failures")
+        health = control.get(prefix + "health") or {}
+        if isinstance(health, str):
+            health = json.loads(health)
+        if health.get("eligible") and not health.get("dispatched") and health.get("waiting"):
+            warn(lane, "no_dispatch")
+
+    pending = set()
+    for row in data["issues"]:
+        iid, ident = row["id"], row["identifier"]
+        if CONTROL_LABEL in labels(row):
+            continue
+        names = labels(row)
+        previous = tracked.get(iid)
+        needs = "mtw:need-human" in names and not closed(row)
+        if closed(row) and not previous:
+            continue
+        recent = [r for r in runs.get(iid) or [] if r.get("issue_id") == iid
+                  and r.get("workspace_id") == state["workspace"] and r.get("agent_id") in workers]
+        active = [r for r in recent if r["status"] in ACTIVE]
+        if needs or previous:
+            since = previous["since"] if previous else now.isoformat()
+            fresh = [r for r in recent if time_of(r["created_at"]) > time_of(since)]
+            if closed(row):
+                stage = "done" if (row.get("status_category") or row["status"]) == "done" else "closed"
+            elif needs:
+                stage = "waiting_human"
+            elif iid not in runs or runs[iid] is None:
+                stage = previous["stage"] if previous["stage"] != "waiting_human" else "awaiting_run"
+            elif any(r["status"] in ACTIVE for r in fresh):
+                stage = "resumed"
+            elif fresh:
+                last = max(fresh, key=lambda r: time_of(r["created_at"]))
+                stage = "run_completed" if last["status"] == "completed" else "run_failed"
+            else:
+                stage = "awaiting_run"
+            if stage == "waiting_human" and previous and previous["stage"] != stage:
+                since = now.isoformat()
+            record = dict(id=ident, stage=stage, since=since)
+            if previous != record:
+                events.append(record)
+            if closed(row):
+                tracked.pop(iid, None)
+            else:
+                tracked[iid] = record
+        if closed(row):
+            continue
+        age = now - time_of(row.get("last_activity_at") or row["updated_at"])
+        if not needs and row["status"] in ("in_progress", "in_review", "todo"):
+            pending.add(ident)
+            if len(active) > 1:
+                warn(ident, "parallel_runs")
+            if age >= timedelta(hours=2) and iid in runs and runs[iid] is not None:
+                if not active:
+                    warn(ident, "no_active_run")
+                elif any(now - time_of(r["created_at"]) >= timedelta(hours=2) for r in active):
+                    warn(ident, "run_stalled")
+        if any(t.startswith("mtw:attempt:") and t[12:].isdecimal() and t[12:] not in ("0", "1") for t in names):
+            warn(ident, "rework")
+    if pending:
+        if state.get("operator_hold") or control.get("mtw_native_operator_hold"):
+            warn("dispatch", "paused")
+        online = {r["id"] for r in data["runtimes"] if r.get("status") == "online"}
+        available = {a["id"] for a in data["agents"] if a.get("runtime_id") in online}
+        for role in ("dev", "review", "verify", "qa"):
+            if state[role] and not available.intersection(state[role]):
+                warn(role, "no_capacity")
+    return dict(alerts=sorted(alerts, key=lambda a: (a["target"], a["code"])), interventions=tracked, transitions=events,
+                unchecked=data.get("unchecked", 0) + sum(value is None for value in runs.values()))
+

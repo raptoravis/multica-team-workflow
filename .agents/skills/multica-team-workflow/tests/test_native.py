@@ -76,7 +76,7 @@ class NativeInstallation(unittest.TestCase):
             role = "issuebot" if "MTW_NATIVE_ISSUEBOT 1" in lines else "dispatch"
             if "MTW_NATIVE_SCANBOT 1" in lines:
                 role = "scanbot"
-            agent=dict(id=role,name=a[a.index("--name")+1],owner_id="owner",runtime_id=a[a.index("--runtime-id")+1],status="idle",permission_mode="private",max_concurrent_tasks=int(a[a.index("--max-concurrent-tasks")+1]),
+            agent=dict(id=role,workspace_id="ws",name=a[a.index("--name")+1],owner_id="owner",runtime_id=a[a.index("--runtime-id")+1],status="idle",permission_mode="private",max_concurrent_tasks=int(a[a.index("--max-concurrent-tasks")+1]),
                        instructions=a[a.index("--instructions")+1],model=a[a.index("--model")+1],thinking_level=a[a.index("--thinking-level")+1])
             if "--permission-mode" in a:
                 agent["permission_mode"] = a[a.index("--permission-mode")+1]
@@ -105,7 +105,7 @@ class NativeInstallation(unittest.TestCase):
             return [dict(id="control-label",name="mtw:type:dispatch-control",usage_count=0)]
         if a[:2]==("issue","create"):
             status = a[a.index("--status")+1] if "--status" in a else "backlog"
-            issue=dict(id="control",project_id="project",title=a[a.index("--title")+1],description=kw["stdin"].replace("\n","\r\n"),status=status,metadata={},labels=[],assignee_id=None)
+            issue=dict(id="control",project_id="project",creator_id="owner",creator_type="member",title=a[a.index("--title")+1],description=kw["stdin"].replace("\n","\r\n"),status=status,metadata={},labels=[],assignee_id=None)
             self.issues["control"]=issue
             return copy.deepcopy(issue)
         if a[:2]==("issue","status"):
@@ -138,7 +138,7 @@ class NativeInstallation(unittest.TestCase):
         if a[:2]==("autopilot","create"):
             title=a[a.index("--title")+1]
             ap_id = {"mtw:Dispatchbot派发QA":"qa-ap", "mtw:Dispatchbot派发Dev":"native-ap", "mtw:Scanbot功能扫描":"scan-ap", "mtw:CI失败Dev修复":"ci-ap"}[title]
-            ap=dict(id=ap_id,title=title,project_id=a[a.index("--project")+1],assignee_id=a[a.index("--agent")+1],description=a[a.index("--description")+1],execution_mode="run_only",status="active",created_by_id=self.user["id"],created_by_type="member")
+            ap=dict(id=ap_id,workspace_id="ws",title=title,project_id=a[a.index("--project")+1],assignee_id=a[a.index("--agent")+1],description=a[a.index("--description")+1],execution_mode="run_only",status="active",created_by_id=self.user["id"],created_by_type="member")
             self.autos[ap["id"]] = ap
             self.triggers[ap["id"]] = []
             return {"autopilot":copy.deepcopy(ap)}

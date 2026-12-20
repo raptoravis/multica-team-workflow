@@ -30,6 +30,9 @@ def _manage(home, *, pause=(), resume=(), apply=False):
     user = cli("user", "profile", "get")
     if user["id"] != state.get("owner"):
         raise ValueError("Only the recorded installation administrator may change bot admission")
+    if apply:
+        from workflow_admin import require_admin
+        require_admin(cli("workspace", "member", "list"), user["id"])
     dispatcher = agents[0]
     if (not isinstance(dispatcher, dict) or not dispatcher.get("agent_id") or not dispatcher.get("agent_name")
             or not isinstance(state.get("bindings"), dict) or not state["bindings"].get(dispatcher["agent_name"])):

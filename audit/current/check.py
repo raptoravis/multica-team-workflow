@@ -296,6 +296,30 @@ def check_installation(docs, prefix, seen, common):
     return rerun
 
 
+def check_live(selected, changes, tracked, root=ROOT):
+    """Pin post-experiment changes separately from immutable replay evidence."""
+    expected = dict(selected)
+    for path, change in changes.items():
+        assert path in selected or re.fullmatch(
+            r"\.agents/skills/multica-team-workflow/templates/[a-z-]+\.tmpl", path
+        ), f"Unexpected live change path: {path}"
+        assert change["selected_sha256"] == selected.get(path), f"Selection mismatch: {path}"
+        digest = change["live_sha256"]
+        assert re.fullmatch("[0-9a-f]{64}", digest) and digest != selected.get(path), path
+        assert change["reason"].strip(), path
+        expected[path] = digest
+    for path, digest in expected.items():
+        file = root / path
+        if digest is None:
+            assert not file.exists(), f"Unexpected file: {path}"
+        else:
+            assert file.is_file() and not file.is_symlink(), f"Missing or redirected file: {path}"
+            assert sha(normalized(file)) == digest, f"Live content mismatch: {path}"
+    for path in tracked:
+        if re.search(r"(?i)(\.mdx?$|\.mdc$|\.tmpl$|\.cursorrules$|(^|/)\.cursor/rules/)", path):
+            assert path in expected or not (root / path).is_file(), f"Unregistered file: {path}"
+
+
 def check():
     with ZipFile(HERE / "evidence.zip") as archive:
         docs, result = replay(archive)
@@ -309,10 +333,10 @@ def check():
     installation = check_installation(docs, "offline", seen, common)
     scores = dict(result["scores"], install=installation["scores"]["install"])
     rows = installation["rows"] + [r for r in result["rows"] if r["task"] == "handoff"]
-    paths = set()
+    selected_hashes = {}
     for row in table("inventory.csv"):
         path = row["path"]
-        paths.add(path)
+        assert path not in selected_hashes, path
         for arm in "ABC":
             assert int(row[arm+"_bytes"]) == len(docs[arm].get(path, b""))
             for mode in ("opened", "inline"):
@@ -323,17 +347,14 @@ def check():
             # Machine discovery only. No instruction body from a losing arm.
             selected = b"".join(docs["B"][path].splitlines(keepends=True)[:4])
         assert int(row["after_bytes"]) == len(selected or b"")
-        if selected is None:
-            assert not (ROOT / path).exists()
-        else:
-            assert normalized(ROOT / path) == selected.replace(b"\r\n", b"\n"), path
-    assert paths == set(docs["A"])
+        selected_hashes[path] = None if selected is None else sha(selected.replace(b"\r\n", b"\n"))
+    assert set(selected_hashes) == set(docs["A"])
     tracked = subprocess.check_output(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
                                       cwd=ROOT).decode().split("\0")
-    for path in tracked:
-        if re.search(r"(?i)(\.mdx?$|\.mdc$|\.tmpl$|\.cursorrules$|(^|/)\.cursor/rules/)", path):
-            assert path in paths or not (ROOT / path).is_file(), path
-    print("Active selection", scores)
+    changes = json.loads((HERE / "live-changes.json").read_bytes())
+    check_live(selected_hashes, changes, tracked)
+    print("Historical selection", scores)
+    print("Verified live changes", sorted(changes))
     from verify_judge import check as check_judge
     check_judge()
 

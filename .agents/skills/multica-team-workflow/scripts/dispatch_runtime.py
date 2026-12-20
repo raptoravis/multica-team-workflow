@@ -2,21 +2,11 @@
 
 import json
 import subprocess
-from concurrent.futures import ThreadPoolExecutor
-from contextvars import copy_context
 from datetime import datetime, timezone
 
-from native_contract import CONTROL_HOLDS, active_claim_run, matches_control, parse_candidate
-from native_autopilots import TERMINAL, DEV_INTERVAL_MINUTES, dev_prompt
-
-
-def parallel_reads(jobs):
-    """One independent context per read. Never schedule writes on this executor."""
-    if not jobs:
-        return {}
-    with ThreadPoolExecutor(max_workers=min(len(jobs), 4)) as pool:
-        pending = {key: pool.submit(copy_context().run, job) for key, job in jobs.items()}
-        return {key: future.result() for key, future in pending.items()}
+from multica_api import parallel_reads as parallel_reads
+from native_contract import CONTROL_HOLDS, WORK_WINDOW_KEY, active_claim_run, matches_control, parse_candidate, work_window_summary
+from native_autopilots import TERMINAL, DEV_INTERVAL_MINUTES, dev_prompt, qa_prompt
 
 
 def run_exclusive(dispatcher):
@@ -96,28 +86,33 @@ def wake_dispatch(cli, issue, claim, now):
             or ticket == meta.get("mtw_consumed") or issue.get("assignee_id") != claim.get("agent")
             or not str(meta.get("mtw_result", "")).startswith(ticket + ":")):
         return "not_eligible"
-    seconds = DEV_INTERVAL_MINUTES * 60
-    if seconds - int(now.timestamp()) % seconds <= 75:
+    qa = claim.get("role") == "qa"
+    seconds = 1800 if qa else DEV_INTERVAL_MINUTES * 60
+    # QA runs at :07 and :37, Dev at five-minute boundaries.
+    if seconds - (int(now.timestamp()) - (420 if qa else 0)) % seconds <= 75:
         return "schedule_due"
     try:
         project, scope = issue["project_id"], meta["mtw_native_scope"]
         ctrl = cli("issue", "get", wake["control"])
         cm = ctrl.get("metadata") or {}
+        window = work_window_summary(cm.get(WORK_WINDOW_KEY), now=now)
         if (not matches_control(ctrl, wake["control"], project, scope)
                 or cm.get("mtw_native_scope") != scope or cm.get("mtw_dispatcher_id") != wake["agent"]
+                or cm.get("mtw_native_activation") in ("paused", "quota_blocked")
+                or (window and (window["state"] != "armed" or window.get("expired")))
                 or any(cm.get(k) for k in CONTROL_HOLDS)):
             return "held"
         rule = cli("autopilot", "get", wake["rule"])["autopilot"]
         if (rule["id"] != wake["rule"] or rule.get("project_id") != project
                 or rule.get("workspace_id") != issue["workspace_id"] or rule["status"] != "active"
                 or rule.get("execution_mode") != "run_only" or rule["assignee_id"] != wake["agent"]
-                or rule.get("description") != dev_prompt(scope)):
+                or rule.get("description") != (qa_prompt(scope) if qa else dev_prompt(scope))):
             return "rule_changed"
         recent = cli("autopilot", "runs", rule["id"], "--limit", "10")["runs"]
         for row in recent:
             started = datetime.fromisoformat(row["triggered_at"].replace("Z", "+00:00"))
             if (row["autopilot_id"] != rule["id"] or row["status"] not in TERMINAL
-                    or (now - started).total_seconds() < 120):
+                    or (now - started).total_seconds() < 30):
                 return "coalesced"
         cli("autopilot", "trigger", rule["id"])
         return "requested"
@@ -126,7 +121,7 @@ def wake_dispatch(cli, issue, claim, now):
 
 
 def worker_done(cli, iid, ticket, *, now=None):
-    """Run as the last Dev/Review step, after the ordinary result read-back."""
+    """Wake Dispatch after a worker's ordinary result read-back."""
     from pathlib import Path
     item = cli("issue", "get", iid)
     meta = item.get("metadata") or {}
@@ -134,7 +129,9 @@ def worker_done(cli, iid, ticket, *, now=None):
     if (item.get("id") != iid or not ticket or claim.get("ticket") != ticket
             or meta.get("mtw_ticket") != ticket or ticket == meta.get("mtw_consumed")
             or not str(meta.get("mtw_result", "")).startswith(ticket + ":")
-            or item.get("assignee_id") != claim.get("agent") or claim.get("role") not in ("dev", "review")
+            or item.get("assignee_id") != claim.get("agent") or claim.get("role") not in ("dev", "review", "qa")
+            or (claim.get("role") == "qa" and (meta["mtw_result"] == ticket + ":done"
+                or not any(label["name"] == "mtw:type:qa-session" for label in item.get("labels", []))))
             or item.get("blocked_count") or any(label["name"] in ("ai-fix", "mtw:need-human")
                                                 for label in item.get("labels", []))):
         raise ValueError("No active handoff for this ticket")

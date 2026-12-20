@@ -890,6 +890,7 @@ class NativeDispatchTests(unittest.TestCase):
         self.assertNotIn("mtw_native_qa_session", io.issues["ctrl-1"]["metadata"])
         created = [i for iid, i in io.issues.items() if iid.startswith("issue-")]
         self.assertTrue(created)
+        self.assertEqual(json.loads(created[0]["metadata"]["mtw_native_claim"])["control_issue"], "ctrl-1")
         self.assertIn("`v3-streaming-speech-reply-isolation`", created[0]["description"])
         self.assertIn(SHA_TIP, created[0]["description"])
         self.assertEqual(nd.FEATURE_ID_RE.search(created[0]["description"])[1], "v3-streaming-speech-reply-isolation")
@@ -916,6 +917,29 @@ class NativeDispatchTests(unittest.TestCase):
         self.assertFalse(any(c[:2] == ("agent", "list") for c in io.calls))
         self.assertFalse(any(c[:2] == ("issue", "list") for c in io.calls))
         self.assertIn("mtw_native_ci_heartbeat", io.issues["ctrl-1"]["metadata"])
+
+    def test_hold_pauses_only_verified_general_rules(self):
+        import tempfile
+        cfg = make_config()
+        io = FakeIO(cfg)
+        dispatcher = nd.NativeDispatcher(cfg, mode="dev", io=io)
+        state = dict(cfg, general_enabled=True, owner="owner",
+                     agents=[dict(role="Generalbot", agent_id="general")])
+        for lane, spec in rule_specs(state).items():
+            if not lane.startswith("general_"):
+                continue
+            state[spec["state_key"]] = lane
+            io.autopilots[lane] = dict(id=lane, title=spec["title"], description=spec["prompt"],
+                                       project_id=cfg["project"], workspace_id=cfg["workspace"],
+                                       created_by_type="member", created_by_id="owner", execution_mode="run_only",
+                                       assignee_id="general", assignee_type="agent", status="active")
+        io.autopilots["general_daily"]["assignee_id"] = "other"
+        with tempfile.TemporaryDirectory() as tmp:
+            dispatcher.runtime_home = Path(tmp)
+            (Path(tmp) / "native.json").write_text(json.dumps(state))
+            paused = dispatcher._pause_managed_autopilots({})
+        self.assertEqual(set(paused), {"general_patrol", "general_weekly"})
+        self.assertEqual(io.autopilots["general_daily"]["status"], "active")
 
     def test_guards_halt_on_backlog_protection_and_paused_bot(self):
         cfg = make_config()

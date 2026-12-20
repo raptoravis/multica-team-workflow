@@ -1,0 +1,162 @@
+"""Optional, data-only QA paths for both catalog formats. No path grants permissions."""
+
+import json
+import re
+
+
+PATH_MARKER = "MTW_NATIVE_QA_PATHS 1"
+DOKI_MARKER = "MTW_NATIVE_QA_DOKI 1"
+DOKI = ("github.com/raptoravis/dokiworlds", "dev")
+CAPABILITIES = {"story_en", "story_zh", "free_story", "free_call"}
+UNAVAILABLE = {"ops_write", "paid"}
+WAIT_SECONDS = {"wait_account": 300, "wait_fixture": 1800, "wait_guard": 3600, "wait_benefit": 21600}
+WAIT_LABELS = {"wait_account": "账号忙", "wait_fixture": "缺剧本或数据", "wait_guard": "请求保护拦截",
+               "wait_benefit": "免费权益不足"}
+PROFILES = ("guest", "gameplay", "creator")
+
+# Forward only a predefined action to a group notification. The full evidence
+# and the concrete decision belong on the issue, never in the notification.
+HUMAN_ACTIONS = {
+    "model": "请测试环境负责人仅对测试账号禁用默认模型，列出可用模型顺序，提供实际使用的模型和零扣费明细的只读查询入口。不要更改共享配置。",
+    "art": "请创作测试负责人准备独立可编辑短篇，仅缺封面或核心图，其他发布条件均满足。确认缺图页可选，提供免费恢复原图的办法。不要改基准草稿。",
+    "identity": "请账号管理员核对测试账号归属与权限，确认仅使用独占的非管理员测试身份，不要提供个人凭据。",
+    "billing": "请计费负责人核对本轮预留与结算，确认无未结费用和重复扣款，明确能否安全重试。",
+    "decision": "请产品负责人在原单确认争议场景的预期结果和验收标准，并写明采用哪一项。",
+    "access": "请环境负责人确认置顶评论所列操作的授权范围，提供限定测试环境的验证入口或明确拒绝。",
+    "scope": "请派单负责人按已测证据缩小剩余验收范围，明确下次只测哪条路径。",
+}
+QA_RESUME = ("满足置顶评论的验收前提后，在原单记录结果。确认没有活动 Run 和其他阻塞，"
+             "设为 Todo、清空负责人，最后移除 mtw:need-human，等 Dispatch 签新票。不要重跑旧 Run。")
+
+
+def human_hint(metadata, ticket):
+    raw = metadata.get("mtw_qa_action")
+    action = HUMAN_ACTIONS.get(raw[len(ticket) + 1:]) if (
+        ticket and isinstance(raw, str) and raw.startswith(ticket + ":")) else None
+    return action or "请技术负责人按原单最新【QA 阻塞】说明落实所需数据、权限或决策，在原单写明处理结果和复验入口。"
+
+
+def worker_policy():
+    waits = "、".join(f"{WAIT_LABELS[key]} {key}" for key in WAIT_SECONDS)
+    return (
+        f"{PATH_MARKER}\n有 MTW_QA_PATH 只验指定 id，guest 不登录，gameplay 不生成，creator 按需核实权益。"
+        "先检查 requires，路径不授予权限。旧单按原范围，先测独立部分。仅常规任务且 claim.qa_paths=1 时，"
+        f"{waits} 可暂缓。先试一次允许的等价入口，仍受限评论【QA 暂缓】附 Run、路径、脱敏证据、"
+        "未测项与恢复条件，同因无新证据不重复评论。按原因写回并复核 mtw_result=TICKET:wait_fixture 等，"
+        "不关单、不消费、不改派。此规则优先于通用阻塞规则。身份、授权、账单异常或需求冲突仍报 human。"
+        "\n报 human 的置顶评论首行写【QA 阻塞】请具体角色完成具体动作。证据前列出「请谁做什么」「完成标准」"
+        "「如何恢复」。写明操作入口、作用范围、要提供的测试数据或要决定的选项、如何验证及回填哪些非敏感信息。"
+        "不要只说请排查。恢复步骤如下。" + QA_RESUME +
+        "仅在适用时，写结果前写并回读 mtw_qa_action=TICKET:CODE，CODE 选 "
+        "model 模型配置、art 缺图草稿、identity 身份、billing 账单、decision 验收决策、access 授权、scope 拆分范围。"
+        "缺测试数据可自动暂缓时仍优先 wait_fixture，勿为通知升级人工。"
+    )
+
+
+def catalog_policy():
+    example = dict(id="opening", profile="gameplay", requires=["story_en"], focus="英文开档", expected="英文开场卡完整")
+    return (
+        "保留 focus 兼容旧节点。多路径或前置不同的功能补 paths 数组，每项独立可验，例 "
+        + json.dumps(example, ensure_ascii=False) + "。功能内稳定唯一小写短 ID，profile 仅 "
+        + "/".join(PROFILES) + "。requires 通常 []，仅 dokiworlds dev 用 " + "/".join(sorted(CAPABILITIES))
+        + "，私有试玩、免费生成或通话按需标注。需平台写或付费分别标 ops_write、paid，保留缺口，"
+        "与普通路径分开。核实首次重试与后续节流的区别，预期故障与实际异常分开。"
+    )
+
+
+def validate_paths(feature):
+    if "paths" not in feature:
+        return
+    paths = feature["paths"]
+    if not isinstance(paths, list) or not 1 <= len(paths) <= 32:
+        raise ValueError("Invalid QA paths")
+    ids = set()
+    for path in paths:
+        if (not isinstance(path, dict) or set(path) - {"id", "profile", "requires", "focus", "expected"}
+                or not isinstance(path.get("id"), str) or not re.fullmatch("[a-z][a-z0-9_-]{0,63}", path["id"])
+                or path["id"] in ids or path.get("profile") not in PROFILES
+                or not all(isinstance(path.get(k), str) and path[k].strip() and len(path[k]) <= 2000
+                           for k in ("focus", "expected"))):
+            raise ValueError("Invalid or duplicate QA path")
+        ids.add(path["id"])
+        req = path.get("requires")
+        if (not isinstance(req, list) or not all(isinstance(r, str) and r in CAPABILITIES | UNAVAILABLE for r in req)
+                or len(set(req)) != len(req) or ("story_en" in req and "story_zh" in req)
+                or (path["profile"] == "guest" and req)
+                or ("free_story" in req and path["profile"] != "creator")
+                or (set(req) & {"story_en", "story_zh", "free_call"} and path["profile"] != "gameplay")):
+            raise ValueError("Invalid QA path requirements")
+
+
+# Bridge the original numbered Doki focus lists until Scanbot publishes explicit paths.
+_LEGACY = {
+    "creator-model-routing-charge-tracking": [
+        ("quote", "creator", [], "报价"),
+        ("disabled-default", "creator", ["ops_write", "free_story"], "禁用"),
+    ],
+    "v3-post-action-npc-reaction-english-opening": [
+        ("action", "gameplay", ["story_zh"], "NPC"),
+        ("input", "gameplay", ["story_zh"], "草稿"),
+        ("retry", "gameplay", ["story_zh"], "重试"),
+        ("opening", "gameplay", ["story_en"], "英文"),
+    ],
+    "digital-human-duel-drama": [
+        ("consent", "gameplay", [], "授权"),
+        ("retry", "gameplay", ["story_en"], "4 秒"),
+        ("live", "gameplay", ["story_en", "free_call"], "首帧"),
+    ],
+}
+
+
+def paths_for(feature, doki):
+    validate_paths(feature)
+    if "paths" in feature:
+        return feature["paths"]
+    schema = _LEGACY.get(feature["id"]) if doki and not feature.get("regression") else None
+    if schema:
+        pieces = re.split(r"(?:^|；)\s*\d+\)\s*", feature["focus"].strip())
+        if len(pieces) == len(schema) + 1 and not pieces[0] and all(
+                keyword in part for (*_, keyword), part in zip(schema, pieces[1:])):
+            return [dict(id=key, profile=profile, requires=req, focus=part, expected=part)
+                    for (key, profile, req, _), part in zip(schema, pieces[1:])]
+    return [None]
+
+
+def marker(path):
+    if not path:
+        return ""
+    return "MTW_QA_PATH " + json.dumps({k: path[k] for k in ("id", "profile", "requires")}, separators=(",", ":")) + "\n"
+
+
+def read_marker(issue):
+    lines = (issue.get("description") or "").splitlines()
+    markers = [i for i, line in enumerate(lines) if line.strip().startswith("MTW_QA_PATH")]
+    if not markers:
+        return None
+    if markers != [1] or not lines[1].startswith("MTW_QA_PATH "):
+        raise ValueError("Ambiguous QA path marker")
+    data = json.loads(lines[1].removeprefix("MTW_QA_PATH "))
+    if not isinstance(data, dict) or set(data) != {"id", "profile", "requires"}:
+        raise ValueError("Malformed QA path")
+    validate_paths({"paths": [dict(data, focus="-", expected="-")]})
+    return data
+
+
+def supports(worker, path):
+    return not path or (worker.get("qa_paths") and set(path["requires"]) <= worker["qa_capabilities"])
+
+
+def valid_retry(record):
+    return (isinstance(record, dict) and isinstance(record.get("ticket"), str) and bool(record["ticket"])
+            and isinstance(record.get("reason"), str) and record["reason"] in WAIT_SECONDS
+            and type(record.get("count")) is int and record["count"] > 0 and type(record.get("retry_at")) is int)
+
+
+def retry_record(previous, result, ticket, now):
+    if valid_retry(previous) and previous["ticket"] == ticket:
+        return previous  # interrupted before consumption
+    count = 1
+    if valid_retry(previous) and previous["reason"] == result:
+        count = previous["count"] + 1
+    delay = min(86400, WAIT_SECONDS[result] * 2 ** min(count - 1, 9))
+    return dict(reason=result, ticket=ticket, count=count, retry_at=now + delay)

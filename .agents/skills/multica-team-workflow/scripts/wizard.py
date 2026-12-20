@@ -12,7 +12,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from multica_api import cli, load, profile, workspace_id
+from multica_api import cli, load, parallel_reads, profile, workspace_id
 from model_settings import select_settings
 from engine_switch import parse_switches, switch_workers, validate_switches
 from naming import naming_options
@@ -26,10 +26,11 @@ from feature_catalog import part_patterns
 from native import (bootstrap_scan_if_needed, merge_policy, native_state, pause_native, print_scan_bootstrap,
                     provision_native, saved_ci, scan_authorization, test_authorization, testbot_enabled_for_install,
                     testbot_options_requested)
-from playwright_agents import allowlist_patterns
-from native_contract import CI_MODES, CI_DELIVERY, DISPATCH_TRIGGERS, PARALLEL_ROLES, ci_settings, worker_concurrency_matches
+from playwright_agents import allowlist_patterns, find_playwright_package_dir
+from native_contract import CI_MODES, CI_DELIVERY, DISPATCH_TRIGGERS, MERGE_SLOT_KEY, PARALLEL_ROLES, ci_settings, worker_concurrency_matches
 from native_autopilots import discover_dispatcher, known_titles
 from installation_sets import begin_set, complete_set, descriptor, select_set
+from workflow_admin import check_project, project_rules, require_creator, verify_workflow
 from provision import INACTIVE, permissions_need_update, register, retire, team
 from setup_workflow import bot_name, initialize_home, matches_scope, repository_id
 from setup_workflow import ALIASES, ROLES, git, install, machine_name, valid, add_concurrency_options, parse_concurrency
@@ -146,7 +147,7 @@ def select_mode(args, saved, interactive):
         selected = choose("mode", "安装模式", [
             dict(id="member", name="普通成员：仅配置本机执行节点"),
             dict(id="admin", name="管理员／调度机：本机节点、Issuebot、Scanbot、Dispatch 和自动化"),
-            dict(id="cleanup", name="清理：卸载本工作流创建的资源，包括缓存（先预览）"),
+            dict(id="cleanup", name="清理：仅原安装管理员可卸载本套资源（先预览）"),
         ], "name", interactive=interactive)["id"]
     if selected not in {"member", "admin", "cleanup"}:
         raise ValueError("Unknown saved installation mode")
@@ -177,7 +178,7 @@ def select_project_mode(args, home, config):
         recorded.add(old["autopilot_id"])
     if len(recorded) > 1:
         raise ValueError("Multiple recorded native rules; review exact IDs")
-    rules = cli("autopilot", "list")["autopilots"]
+    rules = project_rules(cli, config["project"])
     existing = [a for a in rules if a.get("project_id") == config["project"]
                 and (a.get("title") in titles
                      or (a.get("description") or "").startswith(DISPATCH_TRIGGERS["dev"] + " "))]
@@ -189,12 +190,14 @@ def select_project_mode(args, home, config):
                 or current.get("title") not in titles or current.get("execution_mode") != "run_only"
                 or (agent_id and current.get("assignee_id") != agent_id)):
             raise ValueError("Native autopilot identity changed")
+        require_creator(current, config["owner"])
+        verify_workflow(cli, config, ledger)
         if any(a["id"] != pinned for a in existing):
             raise ValueError("Multiple native dispatchers own this project; review exact IDs")
         return False
     if len(existing) > 1:
         raise ValueError("Multiple native dispatchers own this project; review exact IDs")
-    if not existing:
+    if not rules:
         return False
     if old or ledger.get("pending") or ledger.get("created"):
         raise ValueError("A native dispatcher already owns this project; explicitly migrate the partial installation")
@@ -410,6 +413,38 @@ def select_scan_publish(args, team, owner, old, interactive=False):
     return choose("scan-publish", title, [dict(id="split", name=f"授权提交和推送清单目录 {part_patterns(scope['path'])}（含索引 {scope['path']}），可按大功能分目录"),
                                           dict(id="deny", name="仅分析，不写入")],
                   "name", interactive=interactive)["id"]
+
+
+def plan_testbot_upgrade(args, old, interactive, repo):
+    """Resolve optional Testbot adoption locally before an existing administrator upgrade."""
+    installed = testbot_enabled_for_install(old)
+    if not installed and not testbot_options_requested(args):
+        if old.get("test_autopilot_id"):
+            raise ValueError("已记录 Testbot 自动化，但缺少节点和授权，请核对原套件")
+        if old.get("autopilot_id") and not old.get("testbot_skipped"):
+            args.test_publish = choose(
+                "test-publish", f"为已有套件补装 Testbot 和测试自动化 · {old['repository']} → {old['branch']}",
+                [
+                    dict(id="deny", name="只读验证与提 Bug，不提交、不推送"),
+                    dict(id="allow", name="授权提交测试白名单内的文件并普通推送到目标分支"),
+                    dict(id="skip", name="保留当前配置，跳过 Testbot 和测试自动化"),
+                ], "name", interactive=interactive,
+            )["id"]
+    if args.test_publish == "skip":
+        args.test_publish = None
+        if installed or old.get("test_autopilot_id") or testbot_options_requested(args):
+            raise ValueError("skip 仅用于未安装 Testbot 的套件，不能卸载节点或与 Testbot 配置混用")
+        args.skip_testbot = True
+    enabled = testbot_enabled_for_install(old, args)
+    if enabled and not installed and args.playwright_root is None:
+        package = find_playwright_package_dir(repo)
+        if package:
+            root = Path(package).relative_to(repo)
+            args.playwright_root = root.as_posix() if root.parts else ""
+            print("检测到 Playwright 目录", root, "（可用 --playwright-root 指定）")
+    print("Testbot 和测试自动化", "沿用并核对" if installed else "将安装" if enabled else
+          "未启用（可用 --test-publish deny 只读启用）")
+    return enabled
 
 
 def select_test_publish(args, team, owner, old, interactive=False):
@@ -678,18 +713,19 @@ def preview_team(config, agents, previous, caller, planned_labels=()):
 
 
 def configure(args):
+    general_options = (getattr(args, "generalbot", False) or getattr(args, "general_workspace", None) is not None
+                       or getattr(args, "general_notify", None) is not None)
     concurrency = {role + "_concurrency": getattr(args, role + "_concurrency") for role in PARALLEL_ROLES}
-    if any(v is not None for v in concurrency.values()) and (args.switch_admin or args.mode == "cleanup"):
+    if args.switch_admin or args.handoff or args.to_admin or args.to_node:
+        raise ValueError("管理员归属不可转移，禁止交出、换权或接管现有工作流")
+    if any(v is not None for v in concurrency.values()) and args.mode == "cleanup":
         raise ValueError("请在安装或更新执行节点时设置并发数")
-    if args.switch_admin:
-        from admin_switch import switch_admin
-        return switch_admin(args, choose, local_runtimes, select_admin_options, sys.stdin.isatty() and not args.non_interactive)
-    if args.handoff or args.to_admin or args.to_node:
-        raise ValueError("Use --switch-admin for administrator transfers")
     args.engine_switches = parse_switches(args.switch_engine)
     if args.engine_switches and (not args.reuse or args.new_set or args.roles is not None or args.mode == "cleanup"):
         raise ValueError("--switch-engine requires --reuse and cannot be combined with --roles, --new-set or cleanup")
     if args.mode == "cleanup":
+        if general_options:
+            raise ValueError("清理不支持修改 Generalbot 设置")
         from cleanup import cleanup
         if args.issue_workspace or args.issue_concurrency is not None:
             raise ValueError("清理不支持修改 Issuebot 设置")
@@ -705,7 +741,7 @@ def configure(args):
     repo = Path(git(args.repo_dir, "rev-parse", "--show-toplevel")).resolve()
     home = select_set(args,repo,choose,interactive)
     if (home / "admin-switch.json").exists():
-        raise ValueError("请先用 --switch-admin 续接未完成的管理员切换")
+        raise ValueError("发现旧管理员移交记录，保留原记录，禁止覆盖或接管")
     if home.resolve() != home:
         raise ValueError("不支持重定向的 .multica 目录")
     team_file = home / "team.json"
@@ -716,6 +752,8 @@ def configure(args):
     last = manifests[0] if len(manifests) == 1 else (previous or descriptor(home) or native_state(home)) if not manifests else {}
     select_mode(args, last, interactive)
     if args.mode == "cleanup":
+        if general_options:
+            raise ValueError("清理不支持修改 Generalbot 设置")
         from cleanup import cleanup
         if any(v is not None for v in concurrency.values()):
             raise ValueError("请在安装或更新执行节点时设置并发数")
@@ -728,7 +766,7 @@ def configure(args):
     if (home / "cleanup-state.json").exists():
         raise ValueError("Cleanup is in progress; resume with --mode cleanup before installing again")
     saved_native_preflight = native_state(home) if home.exists() else {}
-    test_preflight = bool(args.team and testbot_enabled_for_install(saved_native_preflight, args))
+    test_preflight = args.team and plan_testbot_upgrade(args, saved_native_preflight, interactive, repo)
     if test_preflight:
         test_prev_scope = (saved_native_preflight.get("test_git_authorization") or {}).get("scope") or {}
         pw_root_preflight = (
@@ -779,11 +817,15 @@ def configure(args):
         last.get("project") if last.get("workspace") == space["id"] else None,
         interactive,
     )
-    user = cli("user", "profile", "get")
+    people = parallel_reads({
+        "user": lambda: cli("user", "profile", "get"),
+        "members": lambda: cli("workspace", "member", "list"),
+    })
+    user = people["user"]
     defaults=getattr(args,"set_defaults",{})
     if args.new_set and not args.member and defaults.get("owner")==user["id"]:
         args.member=defaults.get("member")
-    members = [dict(m, id=m["user_id"]) for m in cli("workspace", "member", "list")]
+    members = [dict(m, id=m["user_id"]) for m in people["members"]]
     if not any(m["id"] == user["id"] for m in members):
         raise ValueError("无法确认当前账号的 Workspace 成员身份")
     if previous and (previous["workspace"] != space["id"] or previous["project"] != project["id"]):
@@ -797,15 +839,24 @@ def configure(args):
         for field in ("branch", "tech_lead", "member", "machine"):
             if not getattr(args, field) and legacy_native.get(field):
                 setattr(args, field, legacy_native[field])
+    for cached in (descriptor(home), previous, saved_native_preflight):
+        if cached.get("owner") and cached["owner"] != user["id"]:
+            raise ValueError("本机缓存属于其他账号，请使用独立套件，禁止覆盖管理员")
+    if not args.team and saved_native_preflight.get("control_issue"):
+        raise ValueError("不能将管理员套件改为普通成员，请使用独立套件")
     if select_project_mode(args, home, project_scope):
         previous = {}
         manifests = existing(repo, home)
+    if args.team:
+        check_project(cli, dict(project_scope, installation_mode="admin"), saved_native_preflight, user["id"])
     if not args.team and (args.merge_policy or args.ci_mode or args.ci_checks):
         raise ValueError("--merge-policy、--ci-mode 和 --ci-check 仅可由本项目的管理员套件设置")
     if not args.team and getattr(args, "model_trial", None):
         raise ValueError("--model-trial 仅可由管理员套件设置")
     if not args.team and (args.issue_workspace or args.issue_concurrency is not None):
         raise ValueError("仅管理员套件可修改 Issuebot 的调用范围和并发")
+    if not args.team and general_options:
+        raise ValueError("仅管理员套件可配置 Generalbot")
     if not args.team and testbot_options_requested(args):
         raise ValueError("仅管理员套件可配置 Testbot（单元测试 / 集成测试 / Playwright E2E）")
     for saved_manifest in manifests:
@@ -813,7 +864,14 @@ def configure(args):
             saved_manifest["project"], project, projects, "title"
         ):
             saved_manifest.update(workspace=space["id"], project=project["id"])
-    remote = cli("agent", "list")
+    # Fail early on an unsettled merge. Provisioning still rechecks CONTROL before writes.
+    reads = {"agents": lambda: cli("agent", "list")}
+    if args.team and saved_native_preflight.get("control_issue"):
+        reads["control"] = lambda: cli("issue", "get", saved_native_preflight["control_issue"])
+    inventory = parallel_reads(reads)
+    if MERGE_SLOT_KEY in (inventory.get("control", {}).get("metadata") or {}):
+        raise ValueError("项目仍有自动合并票据，请先核对合并请求和真实 Run，保留合并记录")
+    remote = inventory["agents"]
     saved_binding = None
     if args.start_daemon:
         saved_native = native_state(home)
@@ -1113,6 +1171,7 @@ def configure(args):
             if discover_dispatcher(config, current_members, cli("agent", "list"), cli) != automatic:
                 raise ValueError("派单身份在预览后发生变化，请重新预览授权")
         if args.team:
+            check_project(cli, config, native_state(home), user["id"])
             pause_native(home, dict(config, owner=user["id"]))
             migrate_labels(home, dict(config, owner=user["id"]), cli, expected_plan=renaming)
         initialize_home(home)
@@ -1152,9 +1211,10 @@ def configure(args):
                 raise ValueError("节点安装已完成，团队仍缺少角色。待其他成员完成注册后重试 --team。")
             ledger = Ledger(home, dict(data, owner=user["id"]))
             ledger.require_resolved()
+            check_project(cli, data, native_state(home), user["id"])
             from resource_prefix import migrate_resources
             migrate_resources(home, dict(data, owner=user["id"]), True)
-            team(data, True, caller=user["id"], agents=agents, resource_log=ledger.record, resource_begin=ledger.begin)
+            team(data, True, caller=user["id"], agents=agents, resource_log=ledger.record, resource_begin=ledger.begin, admin_state=native_state(home))
             from issue_views import ensure_issue_views
             ensure_issue_views(home, dict(data, owner=user["id"]), True)
             data = provision_native(data, home, user, member=member, rows=rows, args=args, apply=True, trigger_scan=False)
@@ -1177,7 +1237,11 @@ def configure(args):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["--workflow-access"]:
+        from workflow_access import entry
+        return entry(argv[1:])
+    parser = argparse.ArgumentParser(description=__doc__, epilog="共享工作流密码授权请使用 --workflow-access --help")
     add_concurrency_options(parser)
     parser.add_argument("--repo-dir", default=".")
     parser.add_argument("--state-dir", help="Configuration cache directory, separate from the code repository")
@@ -1187,11 +1251,8 @@ def main(argv=None):
     parser.add_argument("--node-postfix", action="append", help="Override one node's postfix: role.provider=SUFFIX (repeatable)")
     parser.add_argument("--mode", choices=("member", "admin", "cleanup"),
                         help="Installation mode; asked on first setup and saved for updates")
-    parser.add_argument("--switch-admin", choices=("release", "grant", "accept"),
-                        help="切换管理员。原管理员交出、其他节点所有者换权、新机器接管")
-    parser.add_argument("--to-admin", help="接管成员的名字或账号 ID")
-    parser.add_argument("--to-node", help="新机器上已入队的一个执行节点名称或 ID，用于确认设备")
-    parser.add_argument("--handoff", help="release 返回的切换校验码，用于 grant 或 accept")
+    for retired in ("--switch-admin", "--to-admin", "--to-node", "--handoff"):
+        parser.add_argument(retired, help=argparse.SUPPRESS)
     parser.add_argument("--dispatch-engine", help="Local runtime provider or UUID for the native coordinator (default: saved or Codex)")
     parser.add_argument("--merge-policy", choices=("auto", "manual"),
                         help="管理员设置团队 PR 合并策略。新安装默认 auto，更新沿用原策略")
@@ -1201,8 +1262,11 @@ def main(argv=None):
                         help="configured 模式必须出现的检查名，可重复传入，更新时替换原名单")
     parser.add_argument("--scan-publish", choices=("allow", "split", "deny"),
                         help="Scanbot commit and push: allow (one catalog), split (index and scoped parts with optional feature directories), deny (read only)")
-    parser.add_argument("--test-publish", choices=("allow", "deny"),
-                        help="启用 Testbot（单测/集成测试/Playwright E2E）：allow 允许按白名单提交并普通推送测试资产，deny 仅只读验证并提真 Bug")
+    parser.add_argument("--generalbot", action="store_true", help="管理员增装 Generalbot 和巡检、日报、周报")
+    parser.add_argument("--general-workspace", action=argparse.BooleanOptionalAction, help="允许工作区成员调用 Generalbot，默认仅本人")
+    parser.add_argument("--general-notify", action=argparse.BooleanOptionalAction, help="允许 Generalbot 向已配置飞书群推送摘要，默认关闭")
+    parser.add_argument("--test-publish", choices=("allow", "deny", "skip"),
+                        help="Testbot 和自动化。allow 授权白名单提交和普通推送，deny 只读验证与提 Bug，skip 保持未安装")
     parser.add_argument("--test-engine", help="Testbot 独立运行引擎或本机 Runtime UUID（如 codex、antigravity、claude；省略时沿用 Dispatch Runtime）")
     parser.add_argument("--test-model", help="Testbot 模型（优先沿用同引擎的 Testbot 设置，首次未指定模型与推理强度且引擎相同时沿用 Dispatch）")
     parser.add_argument("--test-effort", help="Testbot 推理强度（如 high、xhigh、none）")

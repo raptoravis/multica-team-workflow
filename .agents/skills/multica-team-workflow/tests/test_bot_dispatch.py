@@ -45,6 +45,8 @@ class BotDispatch(unittest.TestCase):
             self.addCleanup(mock.stop)
 
     def api(self, *a):
+        if a == ("workspace", "member", "list"):
+            return [dict(user_id="owner", role="admin")]
         if a == ("user", "profile", "get"):
             return dict(id=self.user)
         if a[:2] == ("agent", "get"):

@@ -11,6 +11,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
@@ -19,10 +20,12 @@ from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
 import multica_api
-from native_admission import branch_push_runs, source_type_blocker, stage_one_blocker
+from general_capacity import capacity
+import qa_paths
+from native_admission import branch_push_runs, negative_checks, source_type_blocker, stage_one_blocker
 from feature_catalog import PART_KEY, RESERVED_AREA, part_path, unique_keys
-from feishu_notify import FeishuNotifier
-from native_autopilots import DEV_INTERVAL_MINUTES, TERMINAL, execution_history, rule_specs
+from feishu_notify import FeishuNotifier, intervention_hint
+from native_autopilots import DEV_INTERVAL_MINUTES, GENERAL_RULES, TERMINAL, execution_history, general_rule_matches, rule_specs
 from native_contract import (
     BOT_PAUSE_PREFIX,
     BRANCH_CI_MARKER,
@@ -134,6 +137,7 @@ ISSUE_WORKSPACE_PREFIX = "MTW_ISSUE_WORKSPACE "
 VERIFY_DELIVERY_ALLOW = "MTW_VERIFY_DELIVERY allow"
 QA_SESSION_LABEL = "mtw:type:qa-session"
 NEED_HUMAN_LABEL = "mtw:need-human"
+NOTICE_KEY = "mtw_pending_human_notice"
 STAGE_LABELS = set(POLICY["stage_roles"].keys())
 TYPE_LABELS = {
     "mtw:type:bug",
@@ -238,6 +242,10 @@ class WriteBudgetExhausted(Exception):
     """Raised when a single bounded pass reaches its write budget."""
 
 
+class GitHubReadUnavailable(RuntimeError):
+    """One item's read-only evidence is temporarily unavailable."""
+
+
 class DispatcherIO:
     """Thin boundary over multica CLI, gh CLI, and wall-clock time."""
 
@@ -261,6 +269,9 @@ class DispatcherIO:
             timeout=60,
         )
         if result.returncode:
+            checks = negative_checks(args, result) if parse_json else None
+            if checks is not None:
+                return checks
             raise RuntimeError(f"gh {args[:2]}: {result.stderr.strip()}")
         if not parse_json:
             return result.stdout.strip()
@@ -333,6 +344,7 @@ class NativeDispatcher:
         self._control_meta = {}
         self._maintenance = ""
         self._role_pool_alerted = set()
+        self._waited_for_worker = False
 
     def _compute_write_limit(self):
         if self.mode == "qa":
@@ -389,6 +401,8 @@ class NativeDispatcher:
         if owner:
             return owner
         for ap in self._autopilots.values():
+            if ap.get("created_by_type") == "member" and ap.get("created_by_id"):
+                return ap["created_by_id"]
             if ap.get("created_by"):
                 return ap["created_by"]
             if ap.get("owner_id"):
@@ -414,9 +428,12 @@ class NativeDispatcher:
     def _notify(self, *, event_type, reason, target_user_ids=(), fallback_user_ids=(),
                 dedupe_key=None, issue=None, pr_number=None, pr_url=None, commit_sha=None,
                 agent_name=None, details=None, action_hint=None):
-        if self.notifier is None:
+        if self.dry_run or self.mode == "audit":
             return None
-        clean_targets = [uid for uid in target_user_ids if uid and not self._is_agent_id(uid)]
+        if self.notifier is None:
+            self.report["notifications"]["unconfigured"] = True
+            return None
+        clean_targets = list(dict.fromkeys(uid for uid in target_user_ids if uid and not self._is_agent_id(uid)))
         clean_fallbacks = [uid for uid in fallback_user_ids if uid and not self._is_agent_id(uid)]
         if self.tech_lead and self.tech_lead not in clean_fallbacks:
             clean_fallbacks.append(self.tech_lead)
@@ -472,18 +489,37 @@ class NativeDispatcher:
             details=details,
         )
 
-    def _check_role_pool_alert(self, role, *, item=None, extra_roles=()):
+    def _blocked_handoff(self, item, reason):
+        # These states cannot be repaired by reissuing a ticket. Leave ownership
+        # and evidence untouched and let subsequent passes notice a correction.
+        self._block(item["id"], reason)
+        claim = parse_json_str(issue_meta(item).get("mtw_native_claim"))
+        self._notify_system_block(item["id"], reason, issue=item,
+                                  agent_id=claim.get("agent") if isinstance(claim, dict) else None,
+                                  details=["请在原单记录核查结果。调度器将重新检查，勿重跑旧票。"])
+
+    def _check_role_pool_alert(self, role, *, item=None, extra_roles=(), eligible=None):
         roles_to_check = [role, *extra_roles]
         members = []
         for r in roles_to_check:
             members.extend(self._pool_status.get(r, []))
         active = [w for w in members if not w["paused"]]
+        if eligible and active and any(not w["reasons"] for w in active):
+            matching = [w for w in members if not w["reasons"] and eligible(w)]
+            if not matching:
+                self._notify_system_block(item["id"], "required_worker_unavailable", issue=item,
+                                          details=[f"所需执行角色 {role}。修复节点配置后巡检会继续派发。"])
+                return
+            active = [w for w in matching if not w["paused"]]
         if not active:
             return
         # If any non-paused worker is healthy and not cooling, it is merely busy/filtered; do not alert.
         if any(not w["reasons"] and w["cooldown_until"] == 0 for w in active):
             return
         all_cooling = all(w["cooldown_until"] > 0 for w in active)
+        if all_cooling and self.runtime_home and all(
+                w["cooldown_until"] - self.io.now().timestamp() <= 2 * DEV_INTERVAL_MINUTES * 60 for w in active):
+            return  # A short automatic retry is already scheduled.
         condition = "all_workers_cooling" if all_cooling else "all_workers_unavailable"
         if (role, condition) in self._role_pool_alerted:
             return
@@ -781,6 +817,23 @@ class NativeDispatcher:
             items.append(("scan", self._scan_autopilot))
         if self._test_autopilot:
             items.append(("test", self._test_autopilot))
+        # Only a window/hold operation needs the reporting rules. A missing
+        # reporter must never prevent an ordinary worker pass.
+        if self.runtime_home and (self.runtime_home / "native.json").is_file():
+            state = multica_api.load(self.runtime_home / "native.json")
+            if (state.get("general_enabled") and state.get("control_issue") == self.control_id
+                    and state["workspace"] == self.workspace and state["project"] == self.project):
+                specs = rule_specs(state)
+                for lane in GENERAL_RULES.keys() & specs.keys():
+                    rid = state.get(specs[lane]["state_key"])
+                    try:
+                        rule = self.io.cli("autopilot", "get", rid)["autopilot"] if rid else {}
+                    except (RuntimeError, KeyError):
+                        rule = {}
+                    if general_rule_matches(state, lane, rule):
+                        items.append((lane, rule))
+                    else:
+                        self._block(self.control_id, "unverified_general_rule:" + lane)
         return items
 
     def _pause_managed_autopilots(self, found):
@@ -988,7 +1041,10 @@ class NativeDispatcher:
                     active_tasks = occupied_by_agent[aid] if self.runtime_home else self._agent_active_tasks(aid)
                     occupied = len({t.get("issue_id") or t.get("id") for t in active_tasks})
 
-                limit = entry.get("max_concurrent_tasks", 1)
+                maximum = entry.get("max_concurrent_tasks", 1)
+                limit, expiry = capacity(self._control_meta, self.scope, self.dispatcher_id, aid, maximum, now_ts)
+                if expiry == "invalid":
+                    reasons.append("invalid_general_capacity")
                 ws_policy = parse_issue_workspace_marker(lines) if agent else None
                 merge_allow = False
                 opt_grant = {"commit": "deny", "push": "deny", "merge": "deny"}
@@ -1018,6 +1074,8 @@ class NativeDispatcher:
                         ws_policy=ws_policy,
                         lines=lines,
                         limit=limit,
+                        maximum=maximum,
+                        capacity_until=expiry,
                         occupied=occupied,
                         reserved=0,
                         paused=paused,
@@ -1029,6 +1087,9 @@ class NativeDispatcher:
                         ci_grant=ci_grant,
                         has_qa_findings=(QA_FINDINGS_LINE in lines),
                         has_qa_refactor=(QA_REFACTOR_LINE in lines),
+                        qa_paths=qa_paths.PATH_MARKER in lines,
+                        qa_capabilities=(qa_paths.CAPABILITIES if qa_paths.DOKI_MARKER in lines and
+                                         (self.repository, self.branch) == qa_paths.DOKI else set()),
                         has_branch_ci=(BRANCH_CI_MARKER in lines),
                     )
                 )
@@ -1122,6 +1183,9 @@ class NativeDispatcher:
             for w in members:
                 if w["id"] == agent_id:
                     w["cooldown_until"] = until_ts
+        if self.runtime_home and reason == "infrastructure_retry":
+            self._note("worker_backoff", agent=agent_id, until=until_ts, issue=issue_id)
+            return
         owner = self._agent_owner_id(agent_id)
         until_local = datetime.fromtimestamp(until_ts, tz=timezone.utc).astimezone(ZoneInfo(POLICY["quota_reset_timezone"])).strftime("%Y-%m-%d %H:%M %Z")
         details = [f"冷却至：{until_local} ({until_utc})"]
@@ -1143,8 +1207,17 @@ class NativeDispatcher:
         iid = item["id"]
         labels_set = issue_labels(item)
         meta = issue_meta(item)
-        claim = parse_json_str(meta.get("mtw_native_claim"))
-        prev_assignee = item.get("assignee_id")
+        required = 2 + int(NEED_HUMAN_LABEL not in labels_set) + int(bool(consume and ticket))
+        if not self.dry_run and self.writes + required > self.write_limit:
+            raise WriteBudgetExhausted("Insufficient write budget for human handoff")
+        # Save the delivery intent before the label hides this issue from dispatch.
+        # Never persist a card, comments, credentials or arbitrary worker output.
+        if (not re.fullmatch(r"[a-zA-Z0-9_:.-]{1,180}", reason)
+                or (reason.startswith("transition_human:") and reason.rsplit(":", 1)[-1] not in
+                    {key.split(":")[1] for key in POLICY["transitions"]})):
+            reason = "unrecognized_worker_result"
+        notice = dict(id=uuid.uuid4().hex, reason=reason, ticket=meta.get("mtw_ticket"))
+        self._set_meta(iid, NOTICE_KEY, compact_json(notice))
         self._note("escalate_human", issue=item.get("identifier", iid), reason=reason)
         if NEED_HUMAN_LABEL not in labels_set:
             self._add_label(iid, NEED_HUMAN_LABEL)
@@ -1153,6 +1226,40 @@ class NativeDispatcher:
         self._assign(iid, self.tech_lead, no_start=True)
         self._block(iid, reason)
         self.report["handoffs"] += 1
+        self._send_intervention(item, notice)
+
+    def _retry_interventions(self, items):
+        # Dev also checks QA notices so a broken channel needn't wait half an hour.
+        if self.dry_run or not self.notifier:
+            return
+        for item in items:
+            meta = issue_meta(item)
+            if (NEED_HUMAN_LABEL not in issue_labels(item) or meta.get("mtw_native_scope") != self.scope
+                    or NOTICE_KEY not in meta or CONTROL_LABEL in issue_labels(item)):
+                continue
+            notice = parse_json_str(meta[NOTICE_KEY])
+            if (not isinstance(notice, dict) or "ticket" not in notice or notice.get("ticket") != meta.get("mtw_ticket")
+                    or (notice["ticket"] is not None and not isinstance(notice["ticket"], str))
+                    or not isinstance(notice.get("id"), str) or not re.fullmatch("[0-9a-f]{32}", notice["id"])
+                    or not isinstance(notice.get("reason"), str)
+                    or not re.fullmatch(r"[a-zA-Z0-9_:.-]{1,180}", notice["reason"])):
+                continue
+            try:
+                fresh = self._get_issue(item["id"])
+                current = issue_meta(fresh)
+                if (fresh.get("id") == item["id"] and fresh.get("project_id") == self.project
+                        and fresh.get("status") in OPEN_STATUSES.split(",")
+                        and NEED_HUMAN_LABEL in issue_labels(fresh) and current.get("mtw_native_scope") == self.scope
+                        and current.get("mtw_ticket") == notice["ticket"] and current.get(NOTICE_KEY) == meta[NOTICE_KEY]):
+                    self._send_intervention(fresh, notice)
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+                self._note("notice_retry_pending", issue=item["id"])
+
+    def _send_intervention(self, item, notice):
+        iid, reason, ticket = item["id"], notice["reason"], notice["ticket"]
+        labels_set, meta = issue_labels(item), issue_meta(item)
+        claim = parse_json_str(meta.get("mtw_native_claim"))
+        prev_assignee = item.get("assignee_id")
 
         # Determine relevant people to @mention in Feishu
         agent_id = (
@@ -1161,7 +1268,7 @@ class NativeDispatcher:
             or (prev_assignee if self._is_agent_id(prev_assignee) else None)
         )
         targets = []
-        if prev_assignee and not self._is_agent_id(prev_assignee):
+        if prev_assignee and item.get("assignee_type") == "member":
             targets.append(prev_assignee)
         if self.tech_lead:
             targets.append(self.tech_lead)
@@ -1170,7 +1277,7 @@ class NativeDispatcher:
             if worker_owner:
                 targets.append(worker_owner)
         creator = item.get("creator_id")
-        if creator and not self._is_agent_id(creator):
+        if creator and item.get("creator_type") == "member":
             targets.append(creator)
 
         pr_number = None
@@ -1188,24 +1295,42 @@ class NativeDispatcher:
             pr_number = int(meta["mtw_pr"])
             pr_url = f"https://github.com/{self.repo}/pull/{pr_number}"
         if pr_number is None:
+            request = parse_pr_request(item.get("description") or "") if PR_MERGE_LABEL in labels_set else None
             pr_req = parse_json_str(meta.get("mtw_pr_request"))
-            if isinstance(pr_req, dict) and isinstance(pr_req.get("pr"), int):
-                pr_number = pr_req["pr"]
+            if request or (isinstance(pr_req, dict) and isinstance(pr_req.get("pr"), int)):
+                pr_number = int(request["number"]) if request else pr_req["pr"]
                 pr_url = f"https://github.com/{self.repo}/pull/{pr_number}"
 
-        self._notify(
+        qa_handoff = reason == "qa_reported_human" and QA_SESSION_LABEL in labels_set
+        details = ["已暂停本单自动派发。请技术负责人在原单记录处理结论和恢复条件。"]
+        if isinstance(claim, dict) and claim.get("ticket") == ticket and claim.get("run_id"):
+            details.append(f"请核对 Run `{claim['run_id']}` 的结果和原单交接记录。")
+        if qa_handoff:
+            details.append(qa_paths.QA_RESUME)
+        response = self._notify(
             event_type="need_human",
             reason=reason,
             target_user_ids=targets,
             fallback_user_ids=[self.tech_lead],
-            dedupe_key=f"need_human:{self.scope}:{iid}:{reason}",
+            dedupe_key=f"need_human:{self.scope}:{iid}:{notice['id']}",
             issue=item,
             pr_number=pr_number,
             pr_url=pr_url,
             commit_sha=commit_sha,
             agent_name=self._agent_name(agent_id) if agent_id else None,
-            details=[f"工单已自动贴标 `{NEED_HUMAN_LABEL}` 并指派给技术负责人。"],
+            action_hint=qa_paths.human_hint(meta, ticket) if qa_handoff else intervention_hint(reason, meta, ticket),
+            details=details,
         )
+        status = response.get("status") if isinstance(response, dict) else None
+        if status in ("sent", "skipped_dedupe") and self.writes < self.write_limit and not self.dry_run:
+            try:
+                if issue_meta(self._get_issue(iid)).get(NOTICE_KEY) == compact_json(notice):
+                    self._delete_meta(iid, NOTICE_KEY)
+                return
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+                pass  # The same notice ID is deduplicated after a lost acknowledgement.
+        if not self.dry_run:
+            self._note("notice_retry_pending", issue=iid, status=status or "unconfigured")
 
     def _complete_handoff(self, item, *, ticket, next_status, add_labels=(), remove_labels=(),
                           next_key=None, unassign=False, extra_meta=None, clear_meta=()):
@@ -1331,12 +1456,12 @@ class NativeDispatcher:
         if (not isinstance(plan, dict) or not isinstance(claim, dict) or not isinstance(ticket, str) or not ticket
                 or ticket != plan.get("ticket") or ticket != claim.get("ticket")
                 or ticket != meta.get("mtw_consumed")):
-            self._block(iid, "handoff_ticket_mismatch")
+            self._blocked_handoff(item, "handoff_ticket_mismatch")
             return
         target, owner = plan.get("next_status"), plan.get("owner")
         # A lost close response and a deliberate reopen are indistinguishable.
         if target == "done" or plan.get("phase") == "completion_submitted":
-            self._block(iid, "completion_unknown")
+            self._blocked_handoff(item, "completion_unknown")
             return
         labels = issue_labels(item)
         if (plan.get("phase") != "prepared" or target not in ("todo", "in_review")
@@ -1349,7 +1474,7 @@ class NativeDispatcher:
                 or not isinstance(plan.get("remove_labels"), list)
                 or any(not isinstance(n, str) or n not in labels for n in plan["add_labels"])
                 or any(not isinstance(n, str) or n in labels for n in plan["remove_labels"])):
-            self._block(iid, "handoff_state_mismatch")
+            self._blocked_handoff(item, "handoff_state_mismatch")
             return
         # Older markers (including interrupted Dev -> Review) only stored mtw_next separately.
         if "next_key" not in plan:
@@ -1357,7 +1482,7 @@ class NativeDispatcher:
             plan["next_key"] = key if isinstance(key, str) and key.startswith(ticket + "|") else None
         if ((plan["next_key"] is None and set(plan["add_labels"]) & STAGE_LABELS)
                 or (plan["next_key"] is not None and not self._matches_next(item, ticket, plan["next_key"]))):
-            self._block(iid, "handoff_evidence_mismatch")
+            self._blocked_handoff(item, "handoff_evidence_mismatch")
             return
         if self._issue_runs(iid, active=True) or self._check_control_safe_for_write():
             self.report["waiting"] += 1
@@ -1380,14 +1505,25 @@ class NativeDispatcher:
             and not issue_meta(fresh).get("mtw_native_handoff")
         )
 
-    def _claim_and_assign(self, item, role, worker, *, target_status, stage=None, stage_input="",
-                          extra_claim=None):
-        if self._maintenance == "handoff-only":
+    def _admit_claim(self, item, worker):
+        """Re-read CONTROL for every ticket, including both serial merge paths."""
+        if self._check_control_safe_for_write() or self._maintenance == "handoff-only":
             return False
-        guard = self._check_control_safe_for_write()
-        if guard or self._maintenance == "handoff-only":
+        window = work_window_summary(self._control_meta.get(WORK_WINDOW_KEY), now=self.io.now())
+        if window and (window["state"] != "armed" or window.get("expired")):
             return False
         if self._control_meta.get(BOT_PAUSE_PREFIX + worker["id"]) is not None:
+            return False
+        limit, _ = capacity(self._control_meta, self.scope, self.dispatcher_id, worker["id"],
+                            worker.get("maximum", worker.get("limit", 1)), int(self.io.now().timestamp()))
+        if worker.get("occupied", 0) + worker.get("reserved", 0) >= limit:
+            self._note("wait_capacity", issue=item["id"], agent=worker["id"])
+            return False
+        return True
+
+    def _claim_and_assign(self, item, role, worker, *, target_status, stage=None, stage_input="",
+                          extra_claim=None):
+        if self._maintenance == "handoff-only" or not self._admit_claim(item, worker):
             return False
         if self.runtime_home:
             from dispatch_runtime import parallel_reads
@@ -1408,6 +1544,12 @@ class NativeDispatcher:
                 return False
         if self.mode == "dev" and not self._dev_dispatch_current(item, fresh):
             return False
+        if role == "qa" and (fresh.get("status") != "todo" or fresh.get("project_id") != self.project
+                             or fresh.get("description") != item.get("description")
+                             or issue_labels(fresh) != issue_labels(item)
+                             or issue_meta(fresh).get("mtw_ticket") != issue_meta(item).get("mtw_ticket")
+                             or issue_meta(fresh).get("mtw_native_scope") != issue_meta(item).get("mtw_native_scope")):
+            return False
         if NEED_HUMAN_LABEL in issue_labels(fresh) or fresh.get("blocked_count"):
             return False
 
@@ -1425,10 +1567,16 @@ class NativeDispatcher:
             state="prepared",
             misses=0,
         )
-        if role != "qa":
+        if self.runtime_home:
+            lane = "qa" if role == "qa" else "dev"
+            claim["dispatch_wake"] = dict(rule=self._autopilots[lane]["id"],
+                                          control=self.control_id, agent=self.dispatcher_id)
+        if role == "qa":
+            claim["control_issue"] = self.control_id
+            if worker.get("qa_paths"):
+                claim["qa_paths"] = 1
+        else:
             if self.runtime_home and self.mode == "dev":
-                claim["dispatch_wake"] = dict(rule=self._autopilots["dev"]["id"],
-                                              control=self.control_id, agent=self.dispatcher_id)
                 meta = issue_meta(fresh)
                 if (stage == "mtw:verify:stage-1" and meta.get("mtw_quota_ticket")
                         and meta["mtw_quota_ticket"] == meta.get("mtw_consumed") == meta.get("mtw_ticket")):
@@ -1487,6 +1635,20 @@ class NativeDispatcher:
             self._block(iid, "claim_assignee_mismatch")
             return "uncertain", None
         active = self._issue_runs(iid, active=True)
+        # A completion wake can outrun the worker's final process exit.
+        # Wait once per pass, only for the exact reporting Run. Recheck both
+        # ownership and CONTROL before allowing ordinary terminal handling.
+        ticket = claim.get("ticket")
+        if (self.runtime_home and not self.dry_run and not self._waited_for_worker
+                and ticket and ticket == issue_meta(item).get("mtw_ticket")
+                and str(issue_meta(item).get("mtw_result", "")).startswith(ticket + ":")
+                and claim.get("run_id") and active_claim_run(claim, active)):
+            self._waited_for_worker = True
+            time.sleep(2)
+            active = self._issue_runs(iid, active=True)
+            if not active and (self._check_control_safe_for_write()
+                               or not self._handoff_current(item, item.get("status"), claim["agent"])):
+                return "uncertain", None
         if active:
             if (claim.get("role") in ("dev", "review") and claim.get("state") == "prepared" and not claim.get("run_id")
                     and claim.get("ticket") and claim["ticket"] == issue_meta(item).get("mtw_ticket")):
@@ -1512,12 +1674,15 @@ class NativeDispatcher:
             return "active", active[0]
 
         runs = self._issue_runs(iid, active=False)
+        if any(r.get("status") not in RUN_TERMINAL for r in runs):
+            self.report["waiting"] += 1
+            return "active", None
         if claim.get("state") == "prepared" or not claim.get("run_id"):
             prior = set(claim.get("prior_run_ids") or [])
             matches = [r for r in runs if r.get("id") not in prior and r.get("agent_id") == claim.get("agent")]
             if len(matches) == 1:
                 if not claim.get("ticket") or claim["ticket"] != issue_meta(item).get("mtw_ticket"):
-                    self._block(iid, "claim_ticket_mismatch")
+                    self._blocked_handoff(item, "claim_ticket_mismatch")
                     return "uncertain", None
                 claim = dict(claim, run_id=matches[0]["id"], state="assigned")
                 self._set_meta(iid, "mtw_native_claim", compact_json(claim))
@@ -1557,7 +1722,7 @@ class NativeDispatcher:
             return "active", run
         if (run.get("agent_id") != claim["agent"] or not claim.get("ticket")
                 or claim["ticket"] != issue_meta(item).get("mtw_ticket")):
-            self._block(iid, "terminal_claim_mismatch")
+            self._blocked_handoff(item, "terminal_claim_mismatch")
             return "uncertain", None
         return "terminal", run
 
@@ -1578,15 +1743,25 @@ class NativeDispatcher:
         resume = retry and stage == "mtw:verify:stage-1"
         self._complete_handoff(item, ticket=ticket, next_status="in_review" if stage else "todo",
                                unassign=True, extra_meta={"mtw_quota_ticket": ticket} if resume else None)
-        if retry and not self.dry_run and stage not in ("mtw:verify:ci", PR_MERGE_STAGE):
+        return self._released_retry(item, claim, run, "quota")
+
+    def _released_retry(self, item, claim, run, reason):
+        """Only requeue a confirmed release. The ordinary lane selects the spare."""
+        stage, ticket = claim.get("stage"), claim["ticket"]
+        if (self.runtime_home and not self.dry_run and stage not in ("mtw:verify:ci", PR_MERGE_STAGE)
+                and self._maintenance != "handoff-only"):
             fresh = self._get_issue(item["id"])
             current = issue_meta(fresh)
-            if (self._is_dev_lane_issue(fresh) and not fresh.get("assignee_id")
+            eligible = (self._is_dev_lane_issue(fresh) if self.mode == "dev" else
+                        self.mode == "qa" and QA_SESSION_LABEL in issue_labels(fresh)
+                        and current.get("mtw_native_scope") == self.scope
+                        and fresh.get("description") == item.get("description"))
+            if (eligible and not fresh.get("assignee_id") and not fresh.get("blocked_count")
                     and fresh.get("status") == ("in_review" if stage else "todo")
                     and current.get("mtw_ticket") == current.get("mtw_consumed") == ticket
                     and not current.get("mtw_native_handoff") and issue_labels(fresh) == issue_labels(item)
                     and (not stage or current.get(POLICY["stage_inputs"][stage]) == claim.get("input"))):
-                self._note("quota_requeue", issue=item["id"], previous_run=run["id"])
+                self._note(reason + "_requeue", issue=item["id"], previous_run=run["id"])
                 return fresh
 
     def _handle_terminal_without_result(self, item, claim, run):
@@ -1600,7 +1775,7 @@ class NativeDispatcher:
             self._escalate_human(item, f"merge_request_outcome_unknown:{run['id']}", ticket=ticket, consume=True)
             return
 
-        if run.get("status") == "completed":
+        if run.get("status") == "completed" and not str(meta.get("mtw_result", "")).startswith(ticket + ":"):
             done_at = parse_iso(run.get("completed_at"))
             if done_at and (now - done_at).total_seconds() < POLICY["missing_report_grace_seconds"]:
                 self.report["waiting"] += 1
@@ -1611,7 +1786,13 @@ class NativeDispatcher:
         retries = int(meta.get("mtw_native_retries") or "0")
         if meta.get("mtw_native_retry_run") != run["id"]:
             retries += 1
-        until_dt = now + timedelta(seconds=POLICY["retry_cooldown_seconds"])
+        # Back off the failing worker, not every eligible spare. A delivery or
+        # merge may have started publishing, so preserve its conservative delay.
+        fast = self.runtime_home and claim.get("stage") not in ("mtw:verify:deliver", "mtw:verify:ci", PR_MERGE_STAGE)
+        delay = POLICY["retry_cooldown_seconds"]
+        if fast and retries < POLICY["infrastructure_retry_budget"]:
+            delay = min(delay, DEV_INTERVAL_MINUTES * 60 * max(1, retries))
+        until_dt = now + timedelta(seconds=delay)
         until_ts = int(until_dt.timestamp())
         until_utc = until_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
         self._set_cooldown(claim["agent"], until_ts, until_utc, "infrastructure_retry", run_id=run["id"], issue_id=iid)
@@ -1628,28 +1809,45 @@ class NativeDispatcher:
             extra_meta={
                 "mtw_native_retries": str(retries),
                 "mtw_native_retry_run": run["id"],
-                "mtw_native_retry_until": str(until_ts),
+                "mtw_native_retry_until": "0" if fast else str(until_ts),
             },
         )
+        if fast:
+            return self._released_retry(item, claim, run, "infrastructure")
 
     # ------------------------------------------------------------------
     # GitHub read-only helpers (gh CLI)
     # ------------------------------------------------------------------
+    def _read_github(self, *args):
+        # Only PR and ref reads enter here. Never retry an issue/merge write.
+        for attempt in range(2):
+            try:
+                return self.io.gh(*args)
+            except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
+                if attempt:
+                    raise GitHubReadUnavailable("GitHub read failed") from exc
+
+    def _with_github_evidence(self, item, action, *args):
+        try:
+            return action(item, *args)
+        except GitHubReadUnavailable:
+            self._wait_for_evidence(item, "github_read_unavailable")
+
     def _gh_branch_tip(self):
-        ref = self.io.gh("api", f"repos/{self.repo}/git/ref/heads/{quote(self.branch, safe='')}")
+        ref = self._read_github("api", f"repos/{self.repo}/git/ref/heads/{quote(self.branch, safe='')}")
         sha = (ref.get("object") or {}).get("sha") if isinstance(ref, dict) else None
         if not valid_sha(sha):
-            raise RuntimeError("Invalid target branch tip SHA from GitHub")
+            raise GitHubReadUnavailable("Invalid target branch tip SHA from GitHub")
         return sha
 
     def _gh_is_ancestor(self, base_sha, head_sha):
         if base_sha == head_sha:
             return True
-        cmp_data = self.io.gh("api", f"repos/{self.repo}/compare/{base_sha}...{head_sha}")
+        cmp_data = self._read_github("api", f"repos/{self.repo}/compare/{base_sha}...{head_sha}")
         return isinstance(cmp_data, dict) and cmp_data.get("status") in ("ahead", "identical")
 
     def _gh_pr_view(self, pr_num):
-        return self.io.gh(
+        return self._read_github(
             "pr", "view", str(pr_num),
             "--repo", self.repo,
             "--json", "number,state,isDraft,baseRefName,headRefName,headRefOid,mergeable,mergeStateStatus,mergeCommit,isCrossRepository",
@@ -1659,18 +1857,12 @@ class NativeDispatcher:
         args = ["pr", "checks", str(pr_num), "--repo", self.repo, "--json", "name,state,workflow,event,link"]
         if self.ci_policy["ci_mode"] == "strict":
             args.append("--required")
-        try:
-            return self.io.gh(*args)
-        except RuntimeError:
-            return None
+        return self._read_github(*args)
 
     def _gh_strict_branch_protected(self):
         if self.ci_policy["ci_mode"] != "strict":
             return False
-        try:
-            prot = self.io.gh("api", f"repos/{self.repo}/branches/{quote(self.branch, safe='')}/protection")
-        except Exception:
-            return False
+        prot = self._read_github("api", f"repos/{self.repo}/branches/{quote(self.branch, safe='')}/protection")
         if not isinstance(prot, dict):
             return False
         rsc = prot.get("required_status_checks")
@@ -1893,6 +2085,8 @@ class NativeDispatcher:
                 return None, "pr_merged_verification_failed"
             rows = self._gh_pr_checks(pr_num)
             ci_res = ci_decision(self.ci_policy, rows, current=True, protected=self._gh_strict_branch_protected())
+            if ci_res in ("retry", "awaiting_ci"):
+                return None, "github_check_pending"
             if ci_res not in ("pass", "not_requested"):
                 return None, "pr_merged_ci_failed"
             return merged_meta, None
@@ -1952,8 +2146,7 @@ class NativeDispatcher:
                         self._escalate_human(fresh, reason, ticket=ticket, consume=True)
                 return
         if result is None:
-            self._handle_terminal_without_result(item, claim, run)
-            return
+            return self._handle_terminal_without_result(item, claim, run)
 
         self.report["unconsumed_handoffs"] += 1
         attempts = parse_attempt(labels_set)
@@ -1976,8 +2169,7 @@ class NativeDispatcher:
             return
 
         if result == "retry":
-            self._handle_terminal_without_result(item, claim, run)
-            return
+            return self._handle_terminal_without_result(item, claim, run)
 
         pr_state = None
         pr_num_for_state = None
@@ -1990,11 +2182,9 @@ class NativeDispatcher:
                 req = parse_pr_request(item.get("description") or "")
                 if req:
                     pr_num_for_state = int(req["number"])
-        if pr_num_for_state is not None:
-            try:
-                pr_state = self._gh_pr_view(pr_num_for_state).get("state")
-            except Exception:
-                pr_state = None
+        if pr_num_for_state is not None and role == "verify" and stage in (
+                "mtw:verify:ci", "mtw:verify:stage-2", PR_MERGE_STAGE):
+            pr_state = self._gh_pr_view(pr_num_for_state).get("state")
 
         plan = transition(role, result, attempts, stage=stage, pr_state=pr_state)
         if plan["action"] == "human":
@@ -2004,6 +2194,9 @@ class NativeDispatcher:
             return
 
         ev, err = self._validate_dev_evidence(item, role, result, ticket, stage, claim=claim)
+        if err == "github_check_pending":
+            self._wait_for_evidence(item, err)
+            return
         if err == "tip_moved_reverify":
             return self._complete_handoff(
                 item,
@@ -2032,7 +2225,7 @@ class NativeDispatcher:
             if wait_kind == "ci" or (wait_kind == "merge" and pr_state == "OPEN" and not self._has_inflight_merge_request(meta, ticket)):
                 self._release_merge_slot_if_held(ticket)
             next_val = f"{ticket}|{stage}|{meta.get('mtw_published', '')}" if stage == "mtw:verify:ci" else None
-            self._complete_handoff(
+            ready = self._complete_handoff(
                 item,
                 ticket=ticket,
                 next_status="in_review",
@@ -2040,6 +2233,8 @@ class NativeDispatcher:
                 unassign=True,
                 extra_meta={"mtw_native_retries": "0"},
             )
+            if pr_state == "MERGED" and self._maintenance != "handoff-only":
+                return ready
             return
 
         # Normal stage handoff or completion
@@ -2078,6 +2273,24 @@ class NativeDispatcher:
             extra_meta={"mtw_native_retries": "0"},
             clear_meta=("mtw_native_wait",),
         )
+
+    def _wait_for_evidence(self, item, reason):
+        """Keep polling without releasing an uncertain merge or replaying a write."""
+        self.report["waiting"] += 1
+        self._block(item["id"], reason)
+        meta = issue_meta(item)
+        now = int(self.io.now().timestamp())
+        key = "mtw_observation_wait"
+        mark = parse_json_str(meta.get(key))
+        ticket = meta.get("mtw_ticket")
+        if (not isinstance(mark, dict) or mark.get("ticket") != ticket or mark.get("reason") != reason
+                or type(mark.get("since")) is not int or not 0 < mark["since"] <= now):
+            if not self.dry_run and self.writes < self.write_limit:
+                self._set_meta(item["id"], key, compact_json(dict(ticket=ticket, reason=reason, since=now)))
+            return
+        if now - mark["since"] >= 3 * DEV_INTERVAL_MINUTES * 60:
+            self._notify_system_block(item["id"], reason, issue=item,
+                                      details=["已持续等待至少 15 分钟。调度器会继续只读核对，勿重复提交合并请求。"])
 
     def _poll_ci_or_merge_wait(self, item):
         """Return a ready Dev/stage-2 snapshot only when CI advances the issue."""
@@ -2127,6 +2340,8 @@ class NativeDispatcher:
             in_target = valid_sha(merged_sha) and self._gh_is_ancestor(merged_sha, tip)
             rows = self._gh_pr_checks(pr_num)
             ci_res = ci_decision(self.ci_policy, rows, current=(pr.get("headRefOid") == commit), protected=is_protected)
+            if ci_res in ("retry", "awaiting_ci"):
+                return self._wait_for_evidence(item, "github_check_pending")
             ci_passed = ci_res in ("pass", "not_requested")
             commit_tree = None
             merged_tree = None
@@ -2164,8 +2379,7 @@ class NativeDispatcher:
                 # The PR is confirmed merged. Do not hold up unrelated merges
                 # while retrying incomplete file evidence on the next pass.
                 self._release_merge_slot_if_held(meta.get("mtw_ticket", ""))
-                self._block(iid, "merge_file_evidence_pending")
-                self.report["waiting"] += 1
+                self._wait_for_evidence(item, "merge_file_evidence_pending")
                 return
             if plan["action"] == "human":
                 # Keep slot held if post-merge verification failed so a human inspects before next merge.
@@ -2244,7 +2458,9 @@ class NativeDispatcher:
 
         rows = self._gh_pr_checks(pr_num)
         ci_res = ci_decision(self.ci_policy, rows, current=True, protected=is_protected)
-        if ci_res == "awaiting_ci" or ci_res == "retry":
+        if ci_res == "retry":
+            return self._wait_for_evidence(item, "github_checks_unavailable")
+        if ci_res == "awaiting_ci":
             self.report["waiting"] += 1
             return
         if ci_res == "reject":
@@ -2344,8 +2560,7 @@ class NativeDispatcher:
             return
 
         if (
-            self._check_control_safe_for_write() or self._maintenance == "handoff-only"
-            or self._control_meta.get(BOT_PAUSE_PREFIX + verify_w["id"]) is not None
+            not self._admit_claim(item, verify_w)
             or not self._dev_dispatch_current(item, self._get_issue(iid))
             or self._issue_runs(iid, active=True)
         ):
@@ -2419,6 +2634,9 @@ class NativeDispatcher:
     def _record_blocker(self, item, reason):
         self._block(item["id"], reason)
         self.report["preflight_blocked"] += 1
+        if not item.get("assignee_id") and reason != "ci_origin_unverified":
+            self._notify_system_block(item["id"], reason, issue=item,
+                                      details=["请核对来源、工作树和原始 CI 记录。修正后巡检会自动重查。"])
 
     def _report_invalid_source(self, item):
         # Never claim or edit rejected work. Only report scoped, known agent origins.
@@ -2472,7 +2690,7 @@ class NativeDispatcher:
             if item.get("assignee_id") and isinstance(claim, dict) and claim.get("ticket") != meta.get("mtw_consumed"):
                 state, run = self._recover_or_wait_claim(item, claim)
                 if state == "terminal" and run:
-                    ready = self._process_dev_handoff(item, claim, run)
+                    ready = self._with_github_evidence(item, self._process_dev_handoff, claim, run)
                     if ready:
                         unassigned.append(ready)
                 continue
@@ -2515,7 +2733,7 @@ class NativeDispatcher:
                 continue
 
             if stage == "mtw:verify:ci":
-                ready = self._poll_ci_or_merge_wait(item)
+                ready = self._with_github_evidence(item, self._poll_ci_or_merge_wait)
                 if not ready:
                     self.report["eligible"] += 1
                     continue
@@ -2528,7 +2746,7 @@ class NativeDispatcher:
 
             if stage == PR_MERGE_STAGE or (PR_MERGE_LABEL in labels_set and status in ("todo", "in_review")):
                 self.report["eligible"] += 1
-                self._poll_pr_merge_request(item)
+                self._with_github_evidence(item, self._poll_pr_merge_request)
                 continue
 
             if stage:
@@ -2586,7 +2804,11 @@ class NativeDispatcher:
                     if self.runtime_home:
                         self._note("wait_worker", issue=item["id"], role=role, stage=stage)
                     extra = ("deliver",) if stage == "mtw:verify:deliver" and self._pool_status.get("deliver") else ()
-                    self._check_role_pool_alert(role, item=item, extra_roles=extra)
+                    self._check_role_pool_alert(role, item=item, extra_roles=extra, eligible=lambda candidate: (
+                        (not daemon_id or candidate["daemon_id"] == daemon_id)
+                        and (not ws_root or (candidate["ws_policy"] or {}).get("root") == ws_root)
+                        and (not preferred or candidate["id"] == preferred or candidate["role"] == "deliver")
+                        and stage_worker_ok(candidate)))
                     self.report["waiting"] += 1
                     continue
                 extra_claim = None
@@ -2636,7 +2858,10 @@ class NativeDispatcher:
                 if not dev_w:
                     if self.runtime_home:
                         self._note("wait_worker", issue=item["id"], role="dev")
-                    self._check_role_pool_alert("dev", item=item)
+                    self._check_role_pool_alert("dev", item=item, eligible=lambda candidate: (
+                        (not daemon_id or candidate["daemon_id"] == daemon_id)
+                        and (not ws_root or (candidate["ws_policy"] or {}).get("root") == ws_root)
+                        and dev_has_shared_companions(candidate)))
                     self.report["waiting"] += 1
                     continue
                 extra_claim = None
@@ -2678,6 +2903,8 @@ class NativeDispatcher:
             merged_sha = (pr.get("mergeCommit") or {}).get("oid") or ""
             rows = self._gh_pr_checks(pr_num)
             ci_res = ci_decision(self.ci_policy, rows, current=(pr.get("headRefOid") == req["head"]), protected=is_protected)
+            if ci_res in ("retry", "awaiting_ci"):
+                return self._wait_for_evidence(item, "github_check_pending")
             if (
                 pr.get("headRefOid") != req["head"]
                 or not valid_sha(merged_sha)
@@ -2717,7 +2944,9 @@ class NativeDispatcher:
 
         rows = self._gh_pr_checks(pr_num)
         ci_res = ci_decision(self.ci_policy, rows, current=True, protected=is_protected)
-        if ci_res in ("awaiting_ci", "retry"):
+        if ci_res == "retry":
+            return self._wait_for_evidence(item, "github_checks_unavailable")
+        if ci_res == "awaiting_ci":
             self.report["waiting"] += 1
             return
         if ci_res in ("reject", "human"):
@@ -2725,17 +2954,27 @@ class NativeDispatcher:
             self._escalate_human(item, f"pr_request_ci_{ci_res}")
             return
 
-        if self.merge_policy != "auto" or MERGE_SLOT_KEY in self._control_meta or self._maintenance == "handoff-only":
+        if self.merge_policy != "auto":
+            self._manual_pr_notice(item, req, "merge_policy_manual")
+            return
+        if MERGE_SLOT_KEY in self._control_meta or self._maintenance == "handoff-only":
             self.report["waiting"] += 1
             return
 
         verify_w = self._select_delivery_worker(predicate=lambda w: w["merge_allow"])
         if not verify_w:
+            pool = [w for role in ("deliver", "verify") for w in self._pool_status.get(role, [])]
+            if not any(w["merge_allow"] for w in pool):
+                self._manual_pr_notice(item, req, "no_authorized_auto_merge_verify")
+                return
+            self._check_role_pool_alert("verify", item=item, extra_roles=("deliver",),
+                                        eligible=lambda candidate: candidate["merge_allow"])
             self.report["waiting"] += 1
             return
 
-        guard = self._check_control_safe_for_write()
-        if guard or self._control_meta.get(BOT_PAUSE_PREFIX + verify_w["id"]) is not None:
+        if (not self._admit_claim(item, verify_w)
+                or not self._dev_dispatch_current(item, self._get_issue(iid))
+                or self._issue_runs(iid, active=True)):
             return
 
         now_ts = int(self.io.now().timestamp())
@@ -2752,6 +2991,10 @@ class NativeDispatcher:
         if merge_slot_action(self._control_meta, slot_obj, ready=True) != "reserve":
             self.report["waiting"] += 1
             return
+        required = (6 + int("mtw_native_wait" in meta) + int(PR_MERGE_STAGE not in labels_set)
+                    + int(item.get("status") != "in_review"))
+        if not self.dry_run and self.writes + required > self.write_limit:
+            raise WriteBudgetExhausted("Insufficient write budget for a PR merge claim")
         self._set_meta(self.control_id, MERGE_SLOT_KEY, compact_json(slot_obj))
         if "mtw_native_wait" in meta:
             self._delete_meta(iid, "mtw_native_wait")
@@ -2804,6 +3047,16 @@ class NativeDispatcher:
                 claim["state"] = "assigned"
                 self._set_meta(iid, "mtw_native_claim", compact_json(claim))
         self._note("dispatched_pr_merge", issue=item.get("identifier", iid), pr=pr_num, verify=verify_w["name"])
+
+    def _manual_pr_notice(self, item, request, reason):
+        number = int(request["number"])
+        self.report["waiting"] += 1
+        self._notify(event_type="manual_merge", reason=reason, issue=item,
+                     target_user_ids=[self.tech_lead, item.get("creator_id")],
+                     pr_number=number, pr_url=f"https://github.com/{self.repo}/pull/{number}",
+                     commit_sha=request["head"],
+                     dedupe_key=f"manual_merge:{self.scope}:{item['id']}:{number}:{request['head']}:{reason}",
+                     details=["请技术负责人核对目标分支、HEAD 和检查结果。合并后由 Dispatch 自动回查。"])
 
     # ------------------------------------------------------------------
     # QA lane (recover / fallback close / awaiting_deploy / feature rotation)
@@ -2986,35 +3239,71 @@ class NativeDispatcher:
 
     def _select_next_qa_target(self, sha, all_qa_sessions):
         try:
-            groups = self._load_remote_features(sha)
+            if getattr(self, "_qa_catalog_sha", None) != sha:
+                self._qa_catalog = self._load_remote_features(sha)
+                self._qa_catalog_sha = sha
+            groups = self._qa_catalog
         except Exception:
+            self._block(self.control_id, "no_qa_feature_target")
             return None
-        recent_ids = set()
-        recent_cats = []
-        feature_sessions = [s for s in all_qa_sessions if not _is_refactor_qa_session(s)]
-        for s in sorted(feature_sessions, key=lambda x: x.get("created_at") or "", reverse=True)[:30]:
+        # Old sessions cover only the legacy focus. A path's own open issue always
+        # wins, including when it is cooling down or waiting for a person.
+        occupied, uncertain, last, categories = set(), set(), {}, {}
+        for s in sorted(all_qa_sessions, key=lambda x: x.get("created_at") or ""):
+            if _is_refactor_qa_session(s):
+                continue
             text = (s.get("title") or "") + "\n" + (s.get("description") or "")
-            m = FEATURE_ID_RE.search(text)
-            if m:
-                recent_ids.add(m.group(1))
+            # Prefer the exact catalog ID. The legacy title regex can truncate
+            # mixed-case IDs, causing the same open path to be dispatched again.
+            m = (re.search(r"^- 功能 ID：`([^`\r\n]+)`", s.get("description") or "", re.M)
+                 or FEATURE_ID_RE.search(text))
+            if not m:
+                continue
+            try:
+                path = qa_paths.read_marker(s)
+            except ValueError:
+                # A damaged open marker might own any path of this feature.
+                # Don't create a replacement and orphan its existing ticket.
+                if s.get("status") in OPEN_STATUSES.split(","):
+                    uncertain.add(m.group(1))
+                continue
+            key = (m.group(1), path["id"] if path else None)
+            if s.get("status") in OPEN_STATUSES.split(","):
+                occupied.add(key)
+            last[key] = s.get("created_at") or ""
             for cat, _, _ in groups:
-                if cat in text and cat not in recent_cats:
-                    recent_cats.append(cat)
+                if cat in text:
+                    categories[cat] = last[key]
 
-        # Rotate categories: prefer categories not recently covered
-        ordered_groups = sorted(
-            groups,
-            key=lambda g: (1 if g[0] in recent_cats else 0, recent_cats.index(g[0]) if g[0] in recent_cats else -1),
-        )
-        for cat, p_path, items in ordered_groups:
+        candidates = []
+        gaps = self.report.setdefault("qa_gaps", {})
+        doki = (self.repository, self.branch) == qa_paths.DOKI
+        for cat, p_path, items in groups:
             for feat in items:
                 fid = (feat.get("id") or "").strip()
-                if fid and fid not in recent_ids:
-                    return dict(category=cat, part_path=p_path, feature=feat)
-        if ordered_groups and ordered_groups[0][2]:
-            cat, p_path, items = ordered_groups[0]
-            return dict(category=cat, part_path=p_path, feature=items[0])
-        return None
+                if not fid or fid in uncertain:
+                    continue
+                try:
+                    paths = qa_paths.paths_for(feat, doki)
+                except ValueError:
+                    self._block(self.control_id, "invalid_qa_paths:" + fid)
+                    continue
+                for path in paths:
+                    key = (fid, path["id"] if path else None)
+                    if key in occupied:
+                        continue
+                    worker = self._select_worker("qa", predicate=lambda w: qa_paths.supports(w, path))
+                    if not worker:
+                        if path and not any(qa_paths.supports(w, path) for w in self._pool_status.get("qa", [])):
+                            gaps[f"{fid}/{path['id']}"] = path["requires"] or ["qa_paths"]
+                        continue
+                    rank = (key in last, categories.get(cat, ""), last.get(key, ""))
+                    candidates.append((rank, dict(category=cat, part_path=p_path, feature=feat,
+                                                  path=path, worker=worker)))
+        if not candidates:
+            self._note("qa_no_available_path")
+            return None
+        return min(candidates, key=lambda row: row[0])[1]
 
     def _build_qa_session_description(self, nonce, sha, target):
         feat = target["feature"]
@@ -3026,8 +3315,13 @@ class NativeDispatcher:
         reg = feat.get("regression")
         reg_line = f"- **回归用例 ID**：`{reg['id']}`（优先级 {reg['priority']}）\n" if isinstance(reg, dict) else ""
         expected = reg["expected"] if isinstance(reg, dict) else "实测路径核心功能正常完成，无控制台未捕获报错或 4xx/5xx 失败。"
+        path = target.get("path")
+        if path:
+            focus, expected = path["focus"], path["expected"]
+        if isinstance(reg, dict):
+            reg_line += f"- 前置条件：{reg.get('precondition', '')}，证据：{reg.get('evidence', '')}\n"
         return (
-            f"MTW_QA_SESSION {self.scope} {nonce}\n\n"
+            f"MTW_QA_SESSION {self.scope} {nonce}\n{qa_paths.marker(path)}\n"
             f"## 探索目标（单功能单路径）\n"
             f"- **功能分类**：{cat}（`{p_path}`）\n"
             f"- 功能 ID：`{fid}`（{fname}）\n"
@@ -3036,7 +3330,7 @@ class NativeDispatcher:
             f"- **实测路径**：{focus}\n\n"
             f"## 通过条件\n"
             f"1. {expected}\n"
-            f"2. 页面与接口无未捕获控制台错误或 4xx/5xx 异常。\n\n"
+            f"2. 页面与接口无未捕获控制台错误或非预期 4xx/5xx 异常。故障注入须单列证据与恢复结果。\n\n"
             f"{budget_line('standard')}\n"
         )
 
@@ -3050,10 +3344,24 @@ class NativeDispatcher:
             self._notify_system_block(self.control_id, "invalid_qa_session_creation_record")
             return False
         iid = rec.get("issue_id")
+        marker = f"MTW_QA_SESSION {self.scope} {rec['nonce']}"
+        matches = [i for i in open_issues if (i.get("description") or "").splitlines()[:1] == [marker]]
+        if len(matches) > 1 or (iid and matches and matches[0]["id"] != iid):
+            self._block(self.control_id, "duplicate_qa_session_creation")
+            self._notify_system_block(self.control_id, "duplicate_qa_session_creation")
+            return False
+        if not iid and matches:
+            iid = matches[0]["id"]
         if iid:
             item = self._get_issue(iid)
             meta = issue_meta(item)
             claim = parse_json_str(meta.get("mtw_native_claim"))
+            if (item.get("id") != iid or item.get("project_id") != self.project
+                    or item.get("creator_type") != "agent" or item.get("creator_id") != self.dispatcher_id
+                    or (item.get("description") or "").splitlines()[:1] != [marker]
+                    or meta.get("mtw_native_scope") not in (None, self.scope)):
+                self._notify_system_block(self.control_id, "unfinished_qa_session_creation")
+                return False
             if (
                 meta.get("mtw_native_scope") == self.scope
                 and QA_SESSION_LABEL in issue_labels(item)
@@ -3064,21 +3372,33 @@ class NativeDispatcher:
             ):
                 self._delete_meta(self.control_id, "mtw_native_qa_session")
                 return True
+            # Creation succeeded but its acknowledgement, label or scope write
+            # was lost. Only complete this exact, never-started session.
+            if (matches and item.get("status") == "todo" and not item.get("assignee_id")
+                    and not item.get("blocked_count") and issue_labels(item) <= {QA_SESSION_LABEL}
+                    and set(meta) <= {"mtw_native_scope"} and not self._issue_runs(iid)):
+                if self.dry_run or self._check_control_safe_for_write() or self._maintenance:
+                    return False
+                if self._control_meta.get("mtw_native_qa_session") != raw:
+                    return False
+                if QA_SESSION_LABEL not in issue_labels(item):
+                    self._add_label(iid, QA_SESSION_LABEL)
+                if "mtw_native_scope" not in meta:
+                    self._set_meta(iid, "mtw_native_scope", self.scope)
+                fresh = self._get_issue(iid)
+                if (fresh.get("status") == "todo" and not fresh.get("assignee_id")
+                        and issue_labels(fresh) == {QA_SESSION_LABEL} and not fresh.get("blocked_count")
+                        and fresh.get("description") == item.get("description")
+                        and issue_meta(fresh) == {"mtw_native_scope": self.scope}
+                        and fresh.get("project_id") == self.project and fresh.get("creator_id") == self.dispatcher_id):
+                    matches[0].update(fresh)
+                    self._delete_meta(self.control_id, "mtw_native_qa_session")
+                    self._note("recovered_qa_session", issue=iid)
+                    return True
+            if isinstance(claim, dict) and claim.get("state") == "prepared" and item.get("assignee_id"):
+                return False  # The ordinary claim recovery will bind the Run.
             self._block(iid, "unfinished_qa_session_creation")
             self._notify_system_block(iid, "unfinished_qa_session_creation", issue=item)
-            return False
-        # Search for created issue by scope + nonce
-        matches = [
-            i for i in open_issues
-            if f"MTW_QA_SESSION {self.scope} {rec['nonce']}" in (i.get("description") or "")
-        ]
-        if len(matches) == 1:
-            rec["issue_id"] = matches[0]["id"]
-            self._set_meta(self.control_id, "mtw_native_qa_session", compact_json(rec))
-            return False
-        if len(matches) > 1:
-            self._block(self.control_id, "duplicate_qa_session_creation")
-            self._notify_system_block(self.control_id, "duplicate_qa_session_creation")
             return False
         age = int(self.io.now().timestamp()) - int(rec.get("since") or 0)
         misses = int(rec.get("misses") or 0) + 1
@@ -3091,6 +3411,8 @@ class NativeDispatcher:
         return False
 
     def _run_qa_lane(self, open_issues):
+        creation_clear = self._recover_pending_qa_creation(open_issues)
+        pending = parse_json_str(self._control_meta.get("mtw_native_qa_session"))
         qa_items = sorted(
             [
                 i for i in open_issues
@@ -3103,7 +3425,6 @@ class NativeDispatcher:
             key=lambda x: (x.get("created_at") or "", x["id"]),
         )
         self.report["scanned"] = len(qa_items)
-        creation_clear = self._recover_pending_qa_creation(open_issues)
 
         # Phase 1: handle in-flight / terminal QA sessions (including fallback for unconsumed qa:done)
         unassigned_todo = []
@@ -3131,8 +3452,15 @@ class NativeDispatcher:
                         ticket=ticket,
                         next_status="done",
                         extra_meta={"mtw_native_retries": "0"},
-                        clear_meta=("mtw_native_wait", "mtw_native_deploy_wait"),
+                        clear_meta=("mtw_native_wait", "mtw_native_deploy_wait", "mtw_qa_retry"),
                     )
+                elif (result in qa_paths.WAIT_SECONDS and claim.get("qa_paths") == 1
+                      and run.get("status") == "completed" and not _is_refactor_qa_session(item)):
+                    record = qa_paths.retry_record(parse_json_str(meta.get("mtw_qa_retry")), result,
+                                                   ticket, int(self.io.now().timestamp()))
+                    self._complete_handoff(item, ticket=ticket, next_status="todo", unassign=True,
+                                           extra_meta={"mtw_qa_retry": compact_json(record)})
+                    self.report.setdefault("qa_waits", {}).setdefault(result, []).append(item["id"])
                 elif result == "awaiting_deploy" and meta.get("mtw_native_wait") == "deploy":
                     self.report["unconsumed_handoffs"] += 1
                     dw = parse_json_str(meta.get("mtw_native_deploy_wait")) or {}
@@ -3160,15 +3488,30 @@ class NativeDispatcher:
                 elif result == "human":
                     self.report["unconsumed_handoffs"] += 1
                     self._escalate_human(item, "qa_reported_human", ticket=ticket, consume=True)
-                elif result == "quota":
-                    self.report["unconsumed_handoffs"] += 1
-                    self._handle_quota(item, claim, run)
                 else:
-                    self._handle_terminal_without_result(item, claim, run)
+                    if result == "quota":
+                        self.report["unconsumed_handoffs"] += 1
+                        ready = self._handle_quota(item, claim, run)
+                    else:
+                        ready = self._handle_terminal_without_result(item, claim, run)
+                    if ready:
+                        unassigned_todo.append(ready)
                 continue
 
             if not item.get("assignee_id") and item.get("status") == "todo":
-                if meta.get("mtw_native_wait") == "deploy":
+                if not creation_clear and isinstance(pending, dict) and (
+                        pending.get("issue_id") == item["id"] or (item.get("description") or "").splitlines()[:1]
+                        == [f"MTW_QA_SESSION {self.scope} {pending.get('nonce')}"]):
+                    continue
+                retry = parse_json_str(meta.get("mtw_qa_retry"))
+                if "mtw_qa_retry" in meta and not qa_paths.valid_retry(retry):
+                    self._blocked_handoff(item, "invalid_qa_retry")
+                    continue
+                if (retry and retry["ticket"] == meta.get("mtw_consumed")
+                        and retry["retry_at"] > self.io.now().timestamp()):
+                    self.report["waiting"] += 1
+                    self.report.setdefault("qa_waits", {}).setdefault(retry["reason"], []).append(item["id"])
+                elif meta.get("mtw_native_wait") == "deploy":
                     deploy_waiting.append(item)
                 else:
                     unassigned_todo.append(item)
@@ -3185,7 +3528,13 @@ class NativeDispatcher:
             deploy_runs = [r for r in wf_runs if "deploy" in (r.get("name") or "").lower()]
             if any(r.get("status") != "completed" for r in deploy_runs):
                 deploy_running = True
-                self.report["waiting"] += len(deploy_waiting)
+                for item in deploy_waiting:
+                    record = parse_json_str(issue_meta(item).get("mtw_native_deploy_wait"))
+                    since = record.get("since") if isinstance(record, dict) else None
+                    if type(since) is int and self.io.now().timestamp() - since >= POLICY["qa_deploy_wait_seconds"]:
+                        self._escalate_human(item, "qa_deploy_wait_exceeded")
+                    else:
+                        self.report["waiting"] += 1
             elif any(r.get("conclusion") in ("failure", "cancelled", "timed_out") for r in deploy_runs):
                 for item in deploy_waiting:
                     self._delete_meta(item["id"], "mtw_native_wait")
@@ -3199,12 +3548,24 @@ class NativeDispatcher:
         for item in unassigned_todo:
             self.report["eligible"] += 1
             is_refactor = _is_refactor_qa_session(item)
-            qa_w = (
-                self._select_worker("qa", predicate=lambda w: w["has_qa_refactor"])
-                if is_refactor
-                else self._select_worker("qa")
-            )
+            try:
+                path = qa_paths.read_marker(item)
+            except ValueError:
+                self._blocked_handoff(item, "invalid_qa_path")
+                continue
+            needs_paths = path or issue_meta(item).get("mtw_qa_retry")
+            if is_refactor:
+                qa_w = self._select_worker("qa", predicate=lambda w: w["has_qa_refactor"])
+            elif needs_paths:
+                qa_w = self._select_worker("qa", predicate=lambda w: w["qa_paths"] and qa_paths.supports(w, path))
+            else:
+                qa_w = self._select_worker("qa")
             if not qa_w:
+                if needs_paths:
+                    self._check_role_pool_alert("qa", item=item, eligible=lambda candidate:
+                                                candidate["qa_paths"] and qa_paths.supports(candidate, path))
+                    self.report["waiting"] += 1
+                    continue
                 if not is_refactor:
                     self._check_role_pool_alert("qa", item=item)
                 self.report["waiting"] += 1
@@ -3238,7 +3599,8 @@ class NativeDispatcher:
             if tip is None:
                 tip = self._gh_branch_tip()
             if all_issues is None:
-                all_issues = [i for i in self._list_issues(include_closed=True) if QA_SESSION_LABEL in issue_labels(i)]
+                all_issues = [i for i in self._list_issues(include_closed=True) if QA_SESSION_LABEL in issue_labels(i)
+                              and issue_meta(i).get("mtw_native_scope") in (None, "", self.scope)]
             want_refactor = self._should_dispatch_refactor(all_issues)
             refactor_w = (
                 self._select_worker("qa", predicate=lambda w: w["has_qa_refactor"])
@@ -3254,13 +3616,14 @@ class NativeDispatcher:
                 title = f"mtw:[QA Session] {today} refactor:{target['target_id']}"
                 desc = self._build_refactor_session_description(nonce, tip, target)
             else:
-                qa_w = any_qa
                 target = self._select_next_qa_target(tip, all_issues)
                 if not target:
-                    self._block(self.control_id, "no_qa_feature_target")
                     break
+                qa_w = target["worker"]
                 fid = target["feature"]["id"].strip()
                 title = f"mtw:[QA Session] {today} {fid}"
+                if target["path"]:
+                    title += " / " + target["path"]["id"]
                 desc = self._build_qa_session_description(nonce, tip, target)
             rec = dict(nonce=nonce, since=now_ts, state="prepared", issue_id=None, misses=0)
             self._set_meta(self.control_id, "mtw_native_qa_session", compact_json(rec))
@@ -3540,6 +3903,9 @@ class NativeDispatcher:
             )
             h_key, hb_key = "mtw_native_ci_health", "mtw_native_ci_heartbeat"
         elif self.mode == "qa":
+            health["qa_waits"] = {k: len(v) for k, v in self.report.get("qa_waits", {}).items()}
+            gaps = self.report.get("qa_gaps", {})
+            health.update(qa_gap_count=len(gaps), qa_gaps=dict(list(gaps.items())[:10]))
             h_key, hb_key = "mtw_native_qa_health", "mtw_native_qa_heartbeat"
         else:
             h_key, hb_key = "mtw_native_health", "mtw_native_heartbeat"
@@ -3581,6 +3947,7 @@ class NativeDispatcher:
                 self.report["pools"] = {
                     role: [
                         dict(name=w["name"], occupied=w["occupied"], limit=w["limit"], paused=w["paused"],
+                             maximum=w["maximum"], capacity_until=w["capacity_until"],
                              cooling=w["cooldown_until"] > 0, reasons=w["reasons"])
                         for w in members
                     ]
@@ -3596,6 +3963,7 @@ class NativeDispatcher:
                     self._inspect_pools()
                     open_issues = self._list_issues(include_closed=False)
                     if self.mode == "dev":
+                        self._retry_interventions(open_issues)
                         self._run_dev_lane(open_issues)
                     elif self.mode == "qa":
                         self._run_qa_lane(open_issues)

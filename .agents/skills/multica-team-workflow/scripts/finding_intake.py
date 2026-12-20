@@ -1,0 +1,136 @@
+"""Serialize Testbot/QAbot creates on their shared Multica CONTROL, across hosts."""
+
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import sys
+import uuid
+
+import multica_api
+from native_contract import CONTROL_HOLDS, matches_control
+
+PREFIX = "mtw_finding."
+FIELDS = "id,project_id,identifier,status,status_category,title,description,creator_type,creator_id"
+
+
+def scan(cli, project):
+    """Return the actual review material and a token for exactly that open set."""
+    rows = {}
+    seen = set()
+    while True:
+        page = cli("issue", "list", "--project", project, "--sort", "created_at", "--direction", "asc",
+                   "--limit", "100", "--offset", str(len(seen)), "--fields", FIELDS)
+        if (not isinstance(page, dict) or type(page.get("has_more")) is not bool
+                or not isinstance(page.get("issues"), list) or (page["has_more"] and not page["issues"])):
+            raise ValueError("Incomplete issue list")
+        for row in page["issues"]:
+            if (not isinstance(row, dict) or row.get("project_id") != project or not row.get("id")
+                    or row["id"] in seen or not row.get("status") or not row.get("title")):
+                raise ValueError("Invalid or repeated issue row")
+            seen.add(row["id"])
+            if row.get("status_category") in ("done", "closed") or row["status"] in ("done", "cancelled"):
+                continue
+            rows[row["id"]] = {k: row.get(k) for k in FIELDS.split(",")}
+        if not page["has_more"]:
+            break
+    raw = json.dumps([project, rows], sort_keys=True, ensure_ascii=False).encode()
+    return dict(issues=list(rows.values()), snapshot=hashlib.sha256(raw).hexdigest())
+
+
+def reservations(cli, project, scope, control):
+    item = cli("issue", "get", control)
+    meta = item.get("metadata") or {}
+    if (not matches_control(item, control, project, scope) or meta.get("mtw_native_scope") != scope
+            or not meta.get("mtw_dispatcher_id") or any(meta.get(k) for k in CONTROL_HOLDS)):
+        raise ValueError("Invalid or held CONTROL")
+    return {k: v for k, v in meta.items() if k.startswith(PREFIX)}
+
+
+def submit(cli, project, scope, control, agent, snapshot, title, description):
+    if not all(s.strip() for s in (project, scope, control, agent, snapshot, title, description)):
+        raise ValueError("Missing finding input")
+
+    def pending():
+        return reservations(cli, project, scope, control)
+
+    existing = pending()
+    if existing:
+        return dict(status="busy", keys=sorted(existing))
+
+    # A single last-writer-wins key is unsafe: two writers could each read back
+    # their own value. Independent KV entries persist through list visibility.
+    # With atomic per-key writes and fresh reads, a later contender must see
+    # the earlier intent or a list that already includes the earlier create.
+    nonce = uuid.uuid4().hex
+    key = PREFIX + nonce
+    marker = "MTW_FINDING " + nonce
+    try:
+        cli("issue", "metadata", "set", control, "--key", key, "--type", "string", "--value", agent)
+    except Exception as exc:
+        raise RuntimeError(f"Reservation unconfirmed on {control} {key}. No create attempted.") from exc
+    uncertain = False
+    try:
+        active = pending()
+        if active.get(key) != agent:
+            raise RuntimeError("Missing finding reservation")
+        if len(active) != 1:
+            return dict(status="busy", keys=sorted(set(active) - {key}))
+        if scan(cli, project)["snapshot"] != snapshot:
+            return dict(status="rescan")
+
+        # Never retry create after a lost response. Reconcile by the unique
+        # marker, also checking that the next scan can actually see this row.
+        uncertain = True
+        created_id = None
+        try:
+            result = cli("issue", "create", "--project", project, "--status", "todo", "--title", title,
+                         "--description-stdin", "--pr-auto-complete", "off",
+                         stdin=description.rstrip() + "\n\n" + marker)
+            if isinstance(result, dict):
+                created_id = result.get("id")
+        except (RuntimeError, OSError, subprocess.SubprocessError, ValueError) as exc:
+            print(f"Create response unavailable ({type(exc).__name__}), checking {marker}.", file=sys.stderr)
+        matches = [row for row in scan(cli, project)["issues"]
+                   if marker in (row.get("description") or "").splitlines()]
+        if (len(matches) != 1 or matches[0]["creator_type"] != "agent" or matches[0]["creator_id"] != agent
+                or (created_id and matches[0]["id"] != created_id)):
+            raise RuntimeError("Unconfirmed finding")
+        uncertain = False
+        return dict(status="created", id=matches[0]["id"], identifier=matches[0]["identifier"])
+    finally:
+        if uncertain:
+            print(f"Creation uncertain. Keep {control} {key}, reconcile {marker} before release.", file=sys.stderr)
+        else:
+            try:
+                cli("issue", "metadata", "delete", control, "--key", key)
+            except Exception as exc:
+                raise RuntimeError(f"Release unconfirmed on {control} {key}. Check {marker} before retry.") from exc
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--workspace", required=True)
+    parser.add_argument("--project", required=True)
+    parser.add_argument("--profile")
+    actions = parser.add_subparsers(dest="action", required=True)
+    actions.add_parser("scan")
+    create = actions.add_parser("create")
+    for flag in ("scope", "control", "agent", "snapshot", "title", "description-file"):
+        create.add_argument("--" + flag, required=True)
+    args = parser.parse_args(argv)
+    multica_api.workspace_id.set(args.workspace)
+    multica_api.profile.set(args.profile or None)
+    if args.action == "scan":
+        result = scan(multica_api.cli, args.project)
+    else:
+        result = submit(multica_api.cli, args.project, args.scope, args.control, args.agent, args.snapshot,
+                        args.title, Path(args.description_file).read_text(encoding="utf-8-sig"))
+    print(json.dumps(result, ensure_ascii=False))
+    return 0 if result.get("status") in (None, "created") else 2
+
+
+if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.exit(main())

@@ -17,7 +17,12 @@ class Prefix(unittest.TestCase):
             self.assertIn("mtw-" + title[4:], known_titles(lane, "p"))
 
     def test_previous_automation_titles_remain_recognized(self):
-        for lane, old in (("scan", "Scanbot功能扫描自动化"), ("test", "Testbot测试自动化"), ("ci", "CI失败修复自动化")):
+        for lane, old in (
+            ("scan", "Scanbot功能扫描自动化"),
+            ("test", "Testbot测试"),
+            ("test", "Testbot测试自动化"),
+            ("ci", "CI失败修复自动化"),
+        ):
             with self.subTest(lane=lane):
                 names = known_titles(lane, "p")
                 self.assertIn("mtw:" + old, names)

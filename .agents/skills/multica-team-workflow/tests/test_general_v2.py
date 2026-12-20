@@ -1,0 +1,211 @@
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from datetime import timedelta
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import generalbot as gb
+import general_delivery as delivery
+import general_quality as quality
+import general_followup as followup
+from native_autopilots import rule_specs
+from test_generalbot import NOW, issue
+
+A, B, C = ("a"*40, "b"*40, "c"*40)
+
+
+def state():
+    return dict(project="p", workspace="w", repository="github.com/org/demo", branch="dev", owner="owner",
+                agents=[dict(role="Generalbot", agent_id="g")], dev=["d"], qa=[], review=[], verify=[],
+                general_version=2, general_enabled=True, control_issue="ctrl")
+
+
+def session(cfg, pid):
+    key = gb.scope_digest(cfg)
+    row = issue(1, "mtw:type:qa-session", metadata=dict(mtw_native_scope=key, mtw_ticket="t", mtw_result="t:done"))
+    mark = json.dumps(dict(id=pid, requires=[], profile="guest"))
+    path = f"MTW_QA_PATH {mark}" if pid else ""
+    row["description"] = (f"MTW_QA_SESSION {key} abc\n{path}\n功能 ID：\x60login\x60\n派单时 HEAD：\x60{B}\x60")
+    return row
+
+
+class Quality(unittest.TestCase):
+    def test_exact_path_and_version_evidence(self):
+        cfg = state()
+        paths = [dict(id=pid, profile="guest", requires=[], focus="check", expected="ok") for pid in ("ok", "deny")]
+        source = dict(tip=C, baseline=B, groups={"accounts": [dict(id="login", paths=paths, commit=A)]},
+                      manifest={"login": dict(status="covered", feature_commit=A, last_passed_sha=B, unit=["check"])},
+                      includes=lambda x, y: x <= y)
+        rows = [session(cfg, "ok"), session(cfg, None)]
+        result = quality.coverage(cfg, rows, source, NOW)
+        self.assertEqual(result["totals"]["covered_paths"], 1)
+        self.assertEqual(result["totals"]["full_qa"], 0)
+        self.assertEqual(result["gaps"][0]["qa"], "feature_only")
+        self.assertEqual(result["totals"]["automated"], 1)
+        source["groups"]["accounts"][0]["commit"] = C
+        result = quality.coverage(cfg, rows, source, NOW)
+        self.assertEqual(result["gaps"][0]["qa"], "version_unconfirmed")
+        self.assertEqual(result["gaps"][0]["automation"], "stale")
+
+    def test_no_credit_for_foreign_scope_or_failed_result(self):
+        cfg = state()
+        bad = session(cfg, "ok")
+        bad["metadata"]["mtw_result"] = "t:human"
+        other = session(dict(cfg, branch="other"), "ok")
+        self.assertFalse(quality.sessions(cfg, [bad, other]))
+
+    def test_pattern_link_is_only_a_candidate(self):
+        meta = dict(mtw_candidate="x", mtw_candidate_files=json.dumps(dict(candidate="x", files=["a.py"])))
+        past = issue(1, "mtw:type:bug", metadata=meta, updated_at="2026-12-19T18:00:00Z")
+        current = issue(2, "mtw:type:bug", status="todo", when=NOW.isoformat(), metadata=meta)
+        findings = quality.patterns([past, current])
+        self.assertEqual(findings["similar"][0]["kind"], "possible_recurrence")
+        self.assertEqual(findings["common_files"], [dict(file="a.py", issues=["T-1","T-2"])])
+        meta["mtw_candidate"] = "y"
+        self.assertFalse(quality.patterns([past, current])["common_files"])
+
+
+class Tracking(unittest.TestCase):
+    def test_reported_unmarked_resumed_done_and_recurrence(self):
+        cfg = state()
+        row = issue(1, "mtw:need-human", status="in_progress")
+        data = dict(issues=[row], agents=[], runtimes=[], rules={"autopilots":[]}, control={}, runs={})
+        history = {}
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+
+            def observe():
+                diag = followup.diagnose(cfg, data, history, NOW + timedelta(hours=1))
+                history.update(interventions=diag["interventions"])
+                followup.store_history(home, cfg, history)
+                self.assertEqual(followup.read_history(home, cfg)["interventions"], diag["interventions"])
+                return [e["stage"] for e in diag["transitions"]]
+
+            self.assertEqual(observe(), ["waiting_human"])
+            self.assertEqual(observe(), [])
+            row["labels"] = []
+            run = dict(issue_id="1", agent_id="d", workspace_id="w", status="running", created_at=NOW.isoformat())
+            data["runs"]["1"] = [run]
+            self.assertEqual(observe(), ["awaiting_run"])
+            run["created_at"] = (NOW + timedelta(hours=2)).isoformat()
+            self.assertEqual(observe(), ["resumed"])
+            run["status"] = "failed"
+            self.assertEqual(observe(), ["run_failed"])
+            row["status"] = row["status_category"] = "done"
+            self.assertEqual(observe(), ["done"])
+            self.assertFalse(history["interventions"])
+            with self.assertRaises(ValueError):
+                followup.read_history(home, dict(cfg, branch="other"))
+
+    def test_diagnose_checks_runs_and_heartbeat(self):
+        cfg = dict(state(), autopilot_id="ap")
+        row = issue(1, "mtw:attempt:2", status="in_review")
+        data = dict(issues=[row], agents=[], runtimes=[],
+                    rules={"autopilots":[dict(id="ap", status="active")]},
+                    control={"metadata": {"mtw_native_heartbeat":row["created_at"]}},
+                    runs={"1":[], "ap":[{"status":"failed"}]*3})
+        codes = {a["code"] for a in followup.diagnose(cfg, data, {}, NOW)["alerts"]}
+        self.assertEqual(codes, {"no_active_run","rework","no_capacity","heartbeat_stale","repeated_failures"})
+
+    def test_signed_in_run_guard_rejects_wrong_source(self):
+        cfg = dict(state(), general_commits_autopilot_id="wh")
+        spec = rule_specs(cfg)["general_commits"]
+        rule = dict(id="wh", assignee_type="agent", assignee_id="g", status="active", created_by_id="owner",
+                    execution_mode="run_only", created_by_type="member", workspace_id="w", project_id="p",
+                    description=spec["prompt"], title=spec["title"])
+        trigger = dict(kind="webhook", enabled=True, event_filters=spec["filters"])
+        run = dict(task_id="task", autopilot_id="wh", source="schedule", status="running")
+
+        def api(*args):
+            if args[1] == "get":
+                return dict(autopilot=rule, triggers=[trigger])
+            return dict(runs=[run])
+
+        with patch.dict(os.environ, MULTICA_TASK_ID="task"):
+            with self.assertRaises(ValueError):
+                gb.authorize(cfg, "commits", api)
+            run["source"] = "webhook"
+            gb.authorize(cfg, "commits", api)
+            trigger["event_filters"] = []
+            with self.assertRaises(ValueError):
+                gb.authorize(cfg, "commits", api)
+
+
+class Delivery(unittest.TestCase):
+    def test_ignore_known_commits_and_require_exact_references(self):
+        row = issue(1, "mtw:need-human", status="in_progress",
+                    metadata=dict(mtw_pr="11", mtw_merged="11:"+A))
+        commits = [dict(sha=A, title="T-1"), dict(sha=B, title="T-10"), dict(sha=C, title="fix T-1")]
+        result = delivery.correlate([row], dict(commits=commits, tip=C, incomplete=False), {})
+        changes = result["external_candidates"]
+        self.assertEqual(len(changes), 2)
+        self.assertFalse(changes[0]["related"])
+        self.assertIn("解阻", changes[1]["related"][0]["action"])
+
+    def test_record_only_in_verified_automation_and_retain_previous_changes(self):
+        cfg = state()
+        data = dict(issues=[], agents=[], runtimes=[], control={}, rules={"autopilots":[]})
+        window = dict(tip=C, incomplete=False, external_candidates=[dict(sha=C, related=[])])
+        with tempfile.TemporaryDirectory() as folder, patch.object(gb, "snapshot", return_value=data), \
+                patch.object(delivery, "changes", return_value=window) as read:
+            home = Path(folder)
+            gb.run(home, cfg, None, "commits", NOW)
+            self.assertFalse((home / "general-history.json").exists())
+            with patch.object(gb, "authorize", side_effect=ValueError), self.assertRaises(ValueError):
+                gb.run(home, cfg, None, "commits", NOW, record=True)
+            self.assertFalse((home / "general-history.json").exists())
+            with patch.object(gb, "authorize"):
+                gb.run(home, cfg, None, "commits", NOW, record=True)
+            read.return_value = dict(tip=C, incomplete=False, external_candidates=[])
+            result = gb.run(home, cfg, None, "commits", NOW)
+            self.assertEqual(read.call_args.args[2], C)
+            self.assertEqual(result["previous_changes"]["tip"], C)
+            self.assertNotIn("event_key", result)
+            read.return_value = dict(tip=B, incomplete=True, external_candidates=[])
+            with patch.object(gb, "authorize"):
+                gb.run(home, cfg, None, "commits", NOW, record=True)
+            self.assertEqual(followup.read_history(home, cfg)["commit_tip"], C)
+
+    def test_incomplete_history_is_explicit(self):
+        def api(cfg, path):
+            return [dict(sha=A, commit=dict(message="change", committer={"date":NOW.isoformat()}))]
+        self.assertTrue(delivery.commit_window(state(), B, NOW, api)["incomplete"])
+        self.assertFalse(delivery.commit_window(state(), A, NOW, api)["commits"])
+
+    def test_deploy_workflow_does_not_establish_live_version_or_retest(self):
+        row = issue(1, metadata=dict(mtw_pr="11", mtw_merged="11:"+A, other="secret"), updated_at=NOW.isoformat())
+        env = {}
+
+        def stage():
+            return delivery.delivery([row], env, {"dev:deploy":{"status":"success"}}, lambda a,b: True,
+                                     NOW, "dev")["issues"][0]["target"]
+        self.assertEqual(stage(), "unknown")
+        env["dev"] = dict(commit=B, retests={"T-1":dict(commit=A, result="pass")})
+        self.assertEqual(stage(), "awaiting_retest")
+        env["dev"]["retests"]["T-1"]["commit"] = B
+        self.assertEqual(stage(), "retest_pass")
+        env["dev"]["retests"]["T-1"]["result"] = "fail"
+        self.assertEqual(stage(), "retest_fail")
+
+    def test_expired_receipt_and_wrong_scope(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            cfg = state()
+            env = dict(dev={"commit":A, "observed_at":(NOW-timedelta(days=2)).isoformat()})
+            (home / "general-receipts.json").write_text(json.dumps(dict(scope=gb.scope_digest(cfg), environments=env)))
+            self.assertEqual(delivery.receipts(home, cfg, NOW), {})
+            with self.assertRaises(ValueError):
+                delivery.receipts(home, dict(cfg, branch="other"), NOW)
+
+    def test_check_runs_match_pr_head(self):
+        def api(cfg, path):
+            if path.startswith("pulls"):
+                return dict(number=11, state="open", merged=False, head=dict(sha=A),
+                            base=dict(ref="dev", repo=dict(full_name="org/demo")))
+            return dict(total_count=1, check_runs=[dict(head_sha=B, conclusion="success")])
+        self.assertEqual(delivery.pr_status(state(), 11, api)["checks"], "unknown")
+

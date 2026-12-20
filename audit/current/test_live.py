@@ -1,0 +1,58 @@
+import tempfile
+import unittest
+from pathlib import Path
+
+from check import check_live, sha
+
+
+class LiveSelection(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.extra = ".agents/skills/multica-team-workflow/templates/extra.tmpl"
+        self.selected = {"README.md": None, "original.tmpl": sha(b"original\n")}
+        self.changes = {
+            name: dict(selected_sha256=self.selected.get(name), live_sha256=sha(b"current\n"),
+                       reason="Fixture for later revisions")
+            for name in ("README.md", "original.tmpl", self.extra)
+        }
+        for name in self.changes:
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"current\r\n")
+
+    def check(self):
+        tracked = [p.relative_to(self.root).as_posix() for p in self.root.rglob("*") if p.is_file()]
+        check_live(self.selected, self.changes, tracked, self.root)
+
+    def test_explicit_changes_and_line_endings(self):
+        self.check()
+        del self.changes["original.tmpl"]
+        with self.assertRaisesRegex(AssertionError, "Live content mismatch"):
+            self.check()
+        (self.root / "original.tmpl").write_bytes(b"original\r\n")
+        self.check()
+
+    def test_stale_baseline(self):
+        self.selected["original.tmpl"] = sha(b"other")
+        with self.assertRaisesRegex(AssertionError, "Selection mismatch"):
+            self.check()
+
+    def test_missing_and_modified_live_files(self):
+        path = self.root / self.extra
+        path.write_bytes(b"changed")
+        with self.assertRaisesRegex(AssertionError, "Live content mismatch"):
+            self.check()
+        path.unlink()
+        with self.assertRaisesRegex(AssertionError, "Missing"):
+            self.check()
+
+    def test_unregistered_context_is_rejected(self):
+        del self.changes[self.extra]
+        with self.assertRaisesRegex(AssertionError, "Unregistered"):
+            self.check()
+        (self.root / self.extra).unlink()
+        del self.changes["README.md"]
+        with self.assertRaisesRegex(AssertionError, "Unexpected file"):
+            self.check()

@@ -6,7 +6,7 @@ import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
 
-from multica_api import check_scope, cli
+from multica_api import check_scope, cli, parallel_reads
 from feishu_notify import FeishuNotifier
 from native import native_agents, native_state
 from feature_catalog import catalog_summary
@@ -63,7 +63,7 @@ def health_summary(state, plans, histories, metadata, now=None):
         settled = terminal[-1] if terminal else None
         outstanding = sum(row["status"] not in TERMINAL for row in rows)
         pending += outstanding
-        if lane not in ("scan", "test"):
+        if lane in ("dev", "qa", "ci"):
             dispatch_pending += outstanding
         heartbeat = metadata.get("mtw_native_heartbeat" if lane == "dev" else f"mtw_native_{lane}_heartbeat")
         # CONTROL survives handover. Only runs of this exact rule can establish
@@ -86,11 +86,11 @@ def health_summary(state, plans, histories, metadata, now=None):
             blockers.append("provider_quota:" + lane)
         if error and not quota_failure(error):
             blockers.append("latest_run_failed:" + lane)
-        read_only = (
+        read_only = lane.startswith("general_") or (
             (lane == "scan" and state.get("scan_git_authorization", {}).get("publish") == "deny")
             or (lane == "test" and state.get("test_git_authorization", {}).get("publish") == "deny")
         )
-        if ap["status"] == "active" and not completed:
+        if ap["status"] == "active" and not completed and not lane.startswith("general_"):
             blockers.append("awaiting_completed_run:" + lane)
         stale_after = {"dev": 3 * DEV_INTERVAL_MINUTES * 60, "ci": 3600}.get(lane, 5400)
         if ap["status"] == "active" and not read_only and (age is None or age > stale_after):
@@ -236,6 +236,40 @@ def release_hold(home, state, plans, identity, resume, *, extra_resume_ids=(), n
     return updated, metadata, [rule_id for _, rule_id in attempted]
 
 
+def control_snapshot(state, owner, dispatch, scan, test, api):
+    """Read each pinned identity once per check. Never reuse a snapshot across writes."""
+    nodes = {"dispatch": dispatch, "scan": scan, "test": test,
+             "general": next((n for n in state.get("agents", []) if n.get("role") == "Generalbot"), None)}
+    rows = parallel_reads({
+        role: lambda agent=n["agent_id"]: api("agent", "get", agent)
+        for role, n in nodes.items() if n
+    })
+    for role, current in rows.items():
+        n = nodes[role]
+        if (current.get("id") != n["agent_id"] or current.get("name") != n["agent_name"]
+                or current.get("owner_id") != owner or current.get("runtime_id") != state["bindings"][n["agent_name"]]
+                or not matches_scope(state, current, role)):
+            label = {"dispatch": "Dispatch", "scan": "Scanbot", "test": "Testbot", "general": "Generalbot"}[role]
+            raise ValueError(f"Native {label} identity changed")
+    # CONTROL is deliberately last: a hold may arrive during the parallel agent reads.
+    item = api("issue", "get", state["control_issue"])
+    meta = item.get("metadata") or {}
+    scope = scope_digest(state)
+    if (not matches_control(item, state["control_issue"], state["project"], scope)
+            or meta.get("mtw_native_scope") != scope or meta.get("mtw_dispatcher_id") != dispatch["agent_id"]):
+        raise ValueError("Native control identity changed")
+    return meta, rows["dispatch"]
+
+
+def read_histories(plans, api):
+    for lane, plan in plans.items():
+        if not plan["data"]:
+            raise ValueError(f"Missing native automation: {lane}")
+    return parallel_reads({
+        lane: lambda rid=plan["id"]: execution_history(api, rid) for lane, plan in plans.items()
+    })
+
+
 def inspect(home, *, hold=False, protect=False, unhold=False, resume=False, apply=False, notifier=None):
     if unhold and (hold or protect):
         raise ValueError("--unhold cannot be combined with --hold or --protect")
@@ -251,38 +285,18 @@ def inspect(home, *, hold=False, protect=False, unhold=False, resume=False, appl
     user = cli("user", "profile", "get")
     if user["id"] != state.get("owner"):
         raise ValueError("Use the original administrator's native cache and account")
+    if apply:
+        from workflow_admin import require_admin
+        require_admin(cli("workspace", "member", "list"), user["id"])
     nodes = native_agents(state)
     node = nodes[0]
     scan = next((n for n in nodes if n.get("role") == "Scanbot"), None)
     test_node = next((n for n in nodes if n.get("role") == "Testbot"), None)
 
     def identity():
-        agent = cli("agent", "get", node["agent_id"])
-        if (agent.get("id") != node["agent_id"] or agent.get("name") != node["agent_name"]
-                or agent.get("owner_id") != user["id"] or agent.get("runtime_id") != state["bindings"][node["agent_name"]]
-                or not matches_scope(state, agent, "dispatch")):
-            raise ValueError("Native Dispatch identity changed")
-        if scan:
-            current = cli("agent", "get", scan["agent_id"])
-            if (current.get("id") != scan["agent_id"] or current.get("name") != scan["agent_name"]
-                    or current.get("owner_id") != user["id"] or current.get("runtime_id") != state["bindings"][scan["agent_name"]]
-                    or not matches_scope(state, current, "scan")):
-                raise ValueError("Native Scanbot identity changed")
-        if test_node:
-            current = cli("agent", "get", test_node["agent_id"])
-            if (current.get("id") != test_node["agent_id"] or current.get("name") != test_node["agent_name"]
-                    or current.get("owner_id") != user["id"] or current.get("runtime_id") != state["bindings"][test_node["agent_name"]]
-                    or not matches_scope(state, current, "test")):
-                raise ValueError("Native Testbot identity changed")
-        item = cli("issue", "get", state["control_issue"])
-        metadata = item.get("metadata") or {}
-        if (not matches_control(item, state["control_issue"], state["project"], scope_digest(state))
-                or metadata.get("mtw_native_scope") != scope_digest(state) or metadata.get("mtw_dispatcher_id") != node["agent_id"]):
-            raise ValueError("Native control identity changed")
-        return metadata
+        return control_snapshot(state, user["id"], node, scan, test_node, cli)[0]
 
-    metadata = identity()
-    dispatch = cli("agent", "get", node["agent_id"])
+    metadata, dispatch = control_snapshot(state, user["id"], node, scan, test_node, cli)
     runtime_guard = "MTW_NATIVE_DISPATCH_GUARDS 1" in (dispatch.get("instructions") or "").splitlines()
     plans = plan_rules(home, state, state, cli)
     if not plans["ci"]["id"] and not state.get("ci_autopilot_id"):
@@ -291,11 +305,7 @@ def inspect(home, *, hold=False, protect=False, unhold=False, resume=False, appl
         del plans["scan"]  # Preserve read-only inspection and holds for older installations.
     if "test" in plans and not test_node and not plans["test"]["id"]:
         del plans["test"]  # Testbot is optional per installation.
-    histories = {}
-    for lane, plan in plans.items():
-        if not plan["data"]:
-            raise ValueError(f"Missing native automation: {lane}")
-        histories[lane] = execution_history(cli, plan["id"])
+    histories = read_histories(plans, cli)
     summary = health_summary(state, plans, histories, metadata)
     reasons = [b for b in summary["blockers"] if b.startswith("provider_quota:") or b == "dispatch_backlog"]
     should_pause = hold or bool(protect and reasons)

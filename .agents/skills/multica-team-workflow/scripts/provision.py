@@ -7,9 +7,9 @@ from sys import platform
 from tempfile import TemporaryDirectory
 
 from setup_workflow import INACTIVE, matches_scope
-from multica_api import check_command_length, check_scope, cli, cli_command, issues, labels, load, profile
+from multica_api import check_command_length, check_scope, cli, cli_command, issues, labels, load, parallel_reads, profile
 from native_contract import WORKFLOW_LABELS, valid_concurrency, worker_concurrency_matches
-from task_environment import configure_environment
+from task_environment import configure_environment, read_environment, selected_defaults
 from codex_binding import check_account
 
 LABELS = WORKFLOW_LABELS
@@ -33,10 +33,10 @@ def runtime_arguments(node, current, runtime_id):
     existing = arguments((current or {}).get("custom_args"))
     # Chat input can come from a group. Do not grant the coding workers'
     # full-access Codex defaults to the intake agent.
-    if node.get("role") == "Issuebot":
+    if node.get("role") in ("Issuebot", "Generalbot"):
         if existing and existing != ISSUEBOT_WINDOWS_ARGS:
             if current.get("runtime_id") != runtime_id:
-                raise ValueError("Check Issuebot custom_args before switching Runtime")
+                raise ValueError(f"Check {node['role']} custom_args before switching Runtime")
             return existing
         if node["engine"] == "codex" and platform == "win32":
             return list(ISSUEBOT_WINDOWS_ARGS)
@@ -186,8 +186,11 @@ def register(
     allow_members=None,
     checkpoint=None,
 ):
-    existing = cli("agent", "list")
-    runtimes = cli("runtime", "list")
+    inventory = parallel_reads({
+        "agents": lambda: cli("agent", "list"),
+        "runtimes": lambda: cli("runtime", "list"),
+    })
+    existing, runtimes = inventory["agents"], inventory["runtimes"]
     # Check the whole batch before the first write, including direct CLI
     # registrations and Dispatch. An unrelated edit needs no model quota.
     checked = set()
@@ -195,7 +198,7 @@ def register(
         role = node.get("role", "").lower().removesuffix("bot")
         if not valid_concurrency(role, node.get("max_concurrent_tasks", 1)):
             raise ValueError("Invalid max_concurrent_tasks for " + node["agent_name"])
-        if node.get("role") in {"Issuebot", "Scanbot", "Testbot"} and (
+        if node.get("role") in {"Dispatchbot", "Issuebot", "Scanbot", "Testbot", "Generalbot"} and (
                 config.get("installation_mode") != "admin" or not owner or owner != config.get("owner")):
             raise ValueError(node["role"] + " requires the installation administrator")
         name = node["agent_name"]
@@ -209,40 +212,11 @@ def register(
         if runtime and (not owner or runtime["owner_id"] == owner):
             check_account(runtime)
             checked.add(target)
-    ids = {}
-    for node in config["agents"]:
+
+    defaults = selected_defaults(config) if "managed_task_environment" in config else {}
+
+    def inspect_node(node):
         name = node["agent_name"]
-        concurrency = node.get("max_concurrent_tasks", 1)
-        runtime = unique(runtimes, "id", bindings[name])
-        if not runtime or runtime["provider"].lower() != node["engine"].lower():
-            raise ValueError(f"Wrong runtime for {name}")
-        if owner and runtime["owner_id"] != owner:
-            raise ValueError(f"Runtime ownership changed for {name}")
-        instructions = node.get("preview_instructions") or Path(node["instructions"]).read_text(
-            encoding="utf-8"
-        )
-        intake = node.get("role") == "Issuebot"
-        scanner = node.get("role") in {"Scanbot", "Testbot"}
-        members = [] if scanner else config.get("issue_members") if intake else allow_members
-        if intake and config.get("issue_public_to_workspace") is True:
-            if members is not None:
-                raise ValueError("Issuebot 工作区权限与成员名单互斥")
-            desired_permissions = WORKSPACE_ACCESS
-            perm_flags = ["--permission-mode", "public_to", "--public-to-workspace"]
-        else:
-            allowed, perm_flags = permission_args(members, owner)
-            desired_permissions = allowed if members is not None else None
-        verify_text = instructions if node.get("role") in (
-            "Issuebot", "Scanbot", "Testbot", "Dispatchbot", "Devbot", "Verifybot", "QAbot", "Reviewbot"
-        ) else None
-        model_flags = []
-        for field, flag in (("model", "--model"), ("thinking_level", "--thinking-level")):
-            if field in node:
-                model_flags.extend([flag, node[field]])
-        if "workflow_version" in config and not matches_scope(
-            config, {"name": name, "instructions": instructions}, node["role"][:-3].lower()
-        ):
-            raise ValueError(f"节点 {name} 的注册信息与清单不匹配")
         current = unique(existing, "name", name)
         original = (renames or {}).get(name)
         if original:
@@ -264,6 +238,56 @@ def register(
             ):
                 raise ValueError(f"Refusing to take over unrelated agent {name}")
             current = refresh_agent(current)
+            # Only read values for an independently verified, already bound identity.
+            # Return a boolean, never cache secrets or reuse a snapshot for an env write.
+            if (defaults and owner and node["engine"] == "codex" and current["name"] == name
+                    and current["runtime_id"] == bindings[name]):
+                values = read_environment(cli, current["id"], values=True)
+                return current, all(values.get(key) for key in defaults)
+        return current, False
+
+    snapshots = parallel_reads({
+        index: lambda n=node: inspect_node(n) for index, node in enumerate(config["agents"])
+    })
+    pending_release = set()
+    ids = {}
+    for index, node in enumerate(config["agents"]):
+        name = node["agent_name"]
+        concurrency = node.get("max_concurrent_tasks", 1)
+        runtime = unique(runtimes, "id", bindings[name])
+        if not runtime or runtime["provider"].lower() != node["engine"].lower():
+            raise ValueError(f"Wrong runtime for {name}")
+        if owner and runtime["owner_id"] != owner:
+            raise ValueError(f"Runtime ownership changed for {name}")
+        instructions = node.get("preview_instructions") or Path(node["instructions"]).read_text(
+            encoding="utf-8"
+        )
+        intake = node.get("role") == "Issuebot"
+        scanner = node.get("role") in {"Scanbot", "Testbot"}
+        members = [] if scanner else config.get("issue_members") if intake else allow_members
+        general = node.get("role") == "Generalbot"
+        if general:
+            members = [] if not config.get("general_workspace") else None
+        if (intake and config.get("issue_public_to_workspace") is True) or (general and config.get("general_workspace")):
+            if members is not None:
+                raise ValueError("Issuebot 工作区权限与成员名单互斥")
+            desired_permissions = WORKSPACE_ACCESS
+            perm_flags = ["--permission-mode", "public_to", "--public-to-workspace"]
+        else:
+            allowed, perm_flags = permission_args(members, owner)
+            desired_permissions = allowed if members is not None else None
+        verify_text = instructions if node.get("role") in (
+            "Issuebot", "Scanbot", "Testbot", "Generalbot", "Dispatchbot", "Devbot", "Verifybot", "QAbot", "Reviewbot"
+        ) else None
+        model_flags = []
+        for field, flag in (("model", "--model"), ("thinking_level", "--thinking-level")):
+            if field in node:
+                model_flags.extend([flag, node[field]])
+        if "workflow_version" in config and not matches_scope(
+            config, {"name": name, "instructions": instructions}, node["role"][:-3].lower()
+        ):
+            raise ValueError(f"节点 {name} 的注册信息与清单不匹配")
+        current, environment_ready = snapshots[index]
         desired_args = runtime_arguments(node, current, runtime["id"])
         node["custom_args"] = desired_args
         args_changed = bool(current and arguments(current.get("custom_args")) != desired_args)
@@ -285,13 +309,17 @@ def register(
             ):
                 if not owner or current["status"] != "idle":
                     raise ValueError(f"{name} is busy or unmanaged. Cannot update.")
-                ensure_released(config["project"], {current["id"]})
+                if apply:
+                    ensure_released(config["project"], {current["id"]})
+                else:
+                    pending_release.add(current["id"])
                 check_command_length(cli_command("agent", "update", current["id"], *flags))
                 print(
                     "Rename " + current["name"] + " ->" if current["name"] != name else "Update",
                     name,
                 )
                 if apply:
+                    environment_ready = False
                     current = refresh_agent(current)
                     if current["status"] != "idle":
                         raise ValueError(f"{name} became busy before update")
@@ -305,7 +333,8 @@ def register(
                 ids[name] = current["id"]
                 if apply and checkpoint:
                     checkpoint(node, ids[name])
-                configure_environment(config, node, ids[name], runtime["id"], owner, apply, cli)
+                if not environment_ready:
+                    configure_environment(config, node, ids[name], runtime["id"], owner, apply, cli)
             continue
         check_command_length(cli_command("agent", "create", *flags))
         print("Register", name)
@@ -332,6 +361,8 @@ def register(
                                  desired_args if arg_flags else None, owner, desired_permissions,
                                  instructions=verify_text, concurrency=concurrency)
                 configure_environment(config, node, ids[name], runtime["id"], owner, True, cli)
+    if pending_release:
+        ensure_released(config["project"], pending_release)
     return ids
 
 
@@ -370,7 +401,7 @@ def retire(names, config, owner, apply, *, local_ids=None):
                 )
 
 
-def workflow(project, apply, *, resource_log=None, resource_begin=None):
+def workflow(project, apply, *, resource_log=None, resource_begin=None, caller=None):
     name = "mtw:QA-Dev-Verify " + project
     current = cli("project", "workflow", "get", project)
     if not current["uses_default"] and current["workflow"]["name"] != name:
@@ -386,6 +417,9 @@ def workflow(project, apply, *, resource_log=None, resource_begin=None):
         print("Reuse workflow", current["workflow"]["name"])
         return
     item = unique(cli("workflow", "list"), "name", name)
+    if apply and (not item or current["uses_default"]):
+        from workflow_admin import require_operator
+        require_operator(cli, caller)
     if not item:
         print("Create workflow", name)
         if not apply:
@@ -415,6 +449,9 @@ def workflow(project, apply, *, resource_log=None, resource_begin=None):
             if resource_log:
                 resource_log("workflow", item.get("id"), name, restore="default")
     detail = cli("workflow", "get", item["id"])
+    if (detail.get("owner_id") != caller or not caller or detail.get("id") != item["id"]
+            or (not current["uses_default"] and current["workflow"].get("id") != item["id"])):
+        raise ValueError("托管工作流归属或绑定不符，禁止覆盖")
     steps = detail["steps"]
     if not {"todo", "in_progress", "in_review", "done"}.issubset(
         {s["status_key"] for s in steps}
@@ -428,7 +465,10 @@ def workflow(project, apply, *, resource_log=None, resource_begin=None):
             cli(*cmd)
 
 
-def team(config, apply, *, caller=None, agents=None, resource_log=None, resource_begin=None, planned_labels=()):
+def team(config, apply, *, caller=None, agents=None, resource_log=None, resource_begin=None, planned_labels=(), admin_state=None):
+    if apply:
+        from workflow_admin import check_project
+        check_project(cli, config, admin_state or {}, caller)
     project = config["project"]
     if not unique(cli("workspace", "member", "list"), "user_id", config["tech_lead"]):
         raise ValueError("Use the human lead's user_id")
@@ -454,7 +494,7 @@ def team(config, apply, *, caller=None, agents=None, resource_log=None, resource
                     f"请由节点归属者使用 --allow-dispatcher {caller} 更新权限。"
                 )
             selected.append(id_)
-    workflow(project, apply, resource_log=resource_log, resource_begin=resource_begin)
+    workflow(project, apply, resource_log=resource_log, resource_begin=resource_begin, caller=caller)
     for name in sorted(LABELS - labels().keys() - set(planned_labels)):
         print("Create label", name)
         if apply:
@@ -476,7 +516,14 @@ if __name__ == "__main__":
         profile.set(args.profile)
     data = load(args.config)
     check_scope(data)
+    actor = cli("user", "profile", "get")["id"]
+    if data.get("owner", actor) != actor:
+        parser.error("当前登录账号与配置归属不符")
     if args.bindings:
-        register(data, load(args.bindings), args.apply)
+        if any(n.get("role") not in {"Devbot", "Reviewbot", "Verifybot", "QAbot"} for n in data["agents"]):
+            parser.error("管理节点只能通过管理员向导更新")
+        register(data, load(args.bindings), args.apply, owner=actor)
     else:
-        team(data, args.apply)
+        recorded = dict(agents=[dict(role="Dispatchbot", agent_id=data.get("dispatch"))],
+                        autopilot_id=data.get("dispatch_autopilot"), control_issue=data.get("control_issue"))
+        team(data, args.apply, caller=actor, admin_state=recorded)

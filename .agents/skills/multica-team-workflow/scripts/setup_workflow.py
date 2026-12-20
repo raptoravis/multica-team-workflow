@@ -10,7 +10,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from checks import load_checks
-from instructions import render, worker_template
+from instructions import doki_qa_instructions, render, worker_template
 from native_contract import scope_digest, QA_BUG_SOURCE_LABEL, VERIFY_MERGE
 from native_contract import BRANCH_CI_GRANT, CI_DELIVERY
 from native_contract import DEV_FOLLOWERS, PARALLEL_ROLES, DEFAULT_CONCURRENCY, MAX_CONCURRENCY, CONCURRENCY_MARKER, valid_concurrency
@@ -222,6 +222,8 @@ def install(args, *, preview=False, write_manifest=True):
     home = Path(getattr(args, "state_dir", None) or repo / ".multica").absolute()
     if (home / "cleanup-state.json").exists():
         raise ValueError("Cleanup is incomplete; resume cleanup before reinstalling")
+    if write_manifest and not preview and any((home / key).exists() for key in ("native.json", "team.json", "admin-switch.json")):
+        raise ValueError("已有管理员配置，禁止直接覆盖；请使用向导核对管理员身份")
     member = valid(args.member.strip()).lower()
     git(repo, "check-ref-format", "--branch", args.branch)
     if args.branch.startswith("-") or not re.fullmatch(r"[\w./-]+", args.branch):
@@ -322,6 +324,8 @@ def install(args, *, preview=False, write_manifest=True):
                 NATIVE_SCOPE=scope_digest(scope), QA_ORIGIN_LABEL=QA_BUG_SOURCE_LABEL,
                 VERIFY_GIT_AUTHORIZATION=verify_git_instructions(decision) if role == "verify" else "",
             ))
+            if role == "qa":
+                content += doki_qa_instructions(scope, repo, scripts_dir)
             content += "\n" + scope_marker(scope, name, role) + "\n"
             if not preview:
                 target.write_text(content, encoding="utf-8")

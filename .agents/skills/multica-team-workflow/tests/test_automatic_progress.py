@@ -1,0 +1,307 @@
+import json
+import subprocess
+import tempfile
+import unittest
+from datetime import timedelta
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+import test_native_dispatch as fixtures
+import test_native_verify as verify
+import test_qa_paths as qa
+import test_feishu_notify as feishu
+import dispatch_runtime
+import instructions
+import native_dispatch as nd
+from general_capacity import PREFIX
+from setup_workflow import WORKFLOW_VERSION, scope_marker
+
+
+class AutomaticProgress(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name).resolve()
+
+    def runner(self, io, mode="dev", notifier=None):
+        runner = nd.NativeDispatcher(io.config, mode=mode, io=io, notifier=notifier)
+        runner.runtime_home = self.home
+        return runner
+
+    def test_worker_wakes_only_the_correct_lane(self):
+        for role, name in (("dev", "fixer"), ("review", "reviewer"), ("qa", "runner")):
+            body = instructions.worker_template(f"multica-{role}bot-{name}", role)
+            self.assertIn("dispatch_runtime.py", body)
+        io = qa.catalog([qa.path()])
+        self.runner(io, "qa").run()
+        item, = qa.sessions(io)
+        item["workspace_id"] = io.config["workspace"]
+        meta = item["metadata"]
+        ticket = meta["mtw_ticket"]
+        meta["mtw_result"] = ticket + ":human"
+        row = io.ap_runs["ap-qa"][0]
+        row["triggered_at"] = row["created_at"]
+        calls = []
+
+        def cli(*args):
+            if args[:2] == ("autopilot", "trigger"):
+                calls.append(args[-1])
+                return {}
+            return io.cli(*args)
+
+        def finish():
+            return dispatch_runtime.worker_done(cli, item["id"], ticket, now=io.now())["wake"]
+
+        self.assertEqual(finish(), "requested")
+        io.issues["ctrl-1"]["metadata"][nd.WORK_WINDOW_KEY] = json.dumps(dict(state="paused"))
+        self.assertEqual(finish(), "held")
+        del io.issues["ctrl-1"]["metadata"][nd.WORK_WINDOW_KEY]
+        io.autopilots["ap-qa"]["description"] = io.autopilots["ap-dev"]["description"]
+        self.assertEqual(finish(), "rule_changed")
+        self.assertEqual(calls, ["ap-qa"])
+
+    def test_early_wake_requires_terminal_run_and_unchanged_ownership(self):
+        for outcome in ("terminal", "active", "reassigned", "held"):
+            _, io, item = fixtures.NativeDispatchTests()._finished_dev()
+            io.runs["feature"][0]["status"] = "running"
+            original = item["metadata"]["mtw_ticket"]
+
+            def during_wait(seconds):
+                if outcome != "active":
+                    io.runs["feature"][0]["status"] = "completed"
+                if outcome == "reassigned":
+                    item["assignee_id"] = "another"
+                if outcome == "held":
+                    io.issues["ctrl-1"]["metadata"]["mtw_native_operator_hold"] = "maintenance"
+
+            with patch.object(nd.time, "sleep", side_effect=during_wait) as wait:
+                report = self.runner(io).run()
+            wait.assert_called_once_with(2)
+            self.assertEqual(report["dispatched"], int(outcome == "terminal"))
+            if outcome != "terminal":
+                self.assertEqual(item["metadata"]["mtw_ticket"], original)
+                self.assertNotIn("mtw_consumed", item["metadata"])
+
+    def test_qa_lost_create_response_completes_only_the_dispatchers_original_issue(self):
+        for kind in ("lost_response", "missing_scope", "other_creator", "duplicate"):
+            io = qa.catalog([qa.path()])
+            self.runner(io, "qa").run()
+            item, = qa.sessions(io)
+            iid = item["id"]
+            nonce = item["description"].splitlines()[0].split()[-1]
+            control = io.issues["ctrl-1"]["metadata"]
+            control["mtw_native_qa_session"] = json.dumps(dict(nonce=nonce, state="prepared",
+                issue_id=iid if kind != "lost_response" else None))
+            io.runs[iid] = []
+            item.update(status="todo", assignee_id=None, metadata={})
+            if kind == "lost_response":
+                item["labels"] = []
+            if kind == "other_creator":
+                item["creator_id"] = "other"
+            if kind == "duplicate":
+                io.add_issue("duplicate", description=item["description"])
+            io.calls.clear()
+            report = self.runner(io, "qa").run()
+            self.assertFalse(any(c[:2] == ("issue", "create") for c in io.calls))
+            if kind in ("other_creator", "duplicate"):
+                self.assertEqual(report["dispatched"], 0)
+                self.assertIn("mtw_native_qa_session", control)
+            else:
+                self.assertEqual(report["dispatched"], 1)
+                self.assertNotIn("mtw_native_qa_session", control)
+                self.assertEqual(item["metadata"]["mtw_native_scope"], io.scope)
+                self.assertIn(nd.QA_SESSION_LABEL, nd.issue_labels(item))
+
+    def test_non_lowercase_catalog_ids_do_not_duplicate_open_sessions(self):
+        for fid in ("featureA", "x", "支付-确认"):
+            io = qa.catalog([qa.path()])
+            features = [("test", None, [dict(id=fid, name="test", paths=[qa.path()])])]
+            with patch.object(nd.NativeDispatcher, "_load_remote_features", return_value=features):
+                self.runner(io, "qa").run()
+                item, = qa.sessions(io)
+                item["labels"].append(dict(name=nd.NEED_HUMAN_LABEL))
+                self.runner(io, "qa").run()
+                self.assertEqual(len(qa.sessions(io)), 1)
+
+    def test_verify_retry_requires_current_acceptance_ticket_and_preflight(self):
+        helper = verify.NativeVerifyTests()
+        io = verify.FakeVerifyIO(self.home)
+        ticket = f"500.n5.verify.{verify.VER_ID}"
+        claim, meta = helper._seed_issue(io, stage="mtw:verify:stage-1", ticket=ticket)
+        io.runs[verify.ISSUE_ID].append(dict(id="run", status="running", agent_id=verify.VER_ID))
+        meta["mtw_native_claim"] = json.dumps(dict(claim, run_id="run"))
+        worker = helper._make_verifier(io)
+        self.assertFalse(worker.report_failure(ticket, "retry")["ok"])
+        worker.preflight()
+        self.assertTrue(worker.report_failure(ticket, "retry")["ok"])
+        self.assertFalse(worker.report_failure(ticket, "retry")["ok"])
+
+    def test_verify_merge_wakes_dispatch_after_result_readback(self):
+        helper = verify.NativeVerifyTests()
+        io = verify.FakeVerifyIO(self.home)
+        ticket = f"500.n5.verify.{verify.VER_ID}"
+        claim, meta = helper._seed_issue(io, stage="mtw:verify:ci", ticket=ticket)
+        worker = helper._make_verifier(io)
+        worker.runtime_home = self.home
+        with patch.object(dispatch_runtime, "wake_dispatch") as wake:
+            worker._report_result(ticket, "awaiting_merge")
+        self.assertEqual(wake.call_args.args[1]["metadata"]["mtw_result"], ticket + ":awaiting_merge")
+        self.assertEqual(wake.call_args.args[2], claim)
+
+    def test_infrastructure_retry_switches_to_eligible_spare_only_once(self):
+        cfg, io, item = fixtures.NativeDispatchTests()._finished_dev()
+        meta = item["metadata"]
+        old = meta["mtw_ticket"]
+        meta["mtw_result"] = old + ":retry"
+        io.runs["feature"][0]["completed_at"] = io.now().isoformat()
+        original = next(a for a in io.agents if a["id"] == "agent-dev")
+        spare = dict(original, id="spare", name="mtw:Dev-spare")
+        spare["instructions"] = "\n".join(
+            scope_marker(dict(cfg, workflow_version=WORKFLOW_VERSION), spare["name"], "dev")
+            if line.startswith("MTW_SCOPE ") else line for line in original["instructions"].splitlines())
+        io.agents.append(spare)
+        cfg["pools"]["dev"].append(dict(cfg["pools"]["dev"][0], id="spare", name=spare["name"]))
+        self.assertEqual(self.runner(io).run()["dispatched"], 1)
+        self.assertEqual(meta["mtw_consumed"], old)
+        self.assertNotEqual(meta["mtw_ticket"], old)
+        self.assertEqual(item["assignee_id"], "spare")
+        self.assertEqual(meta["mtw_native_retries"], "1")
+        self.assertEqual(self.runner(io).run()["dispatched"], 0)
+
+    def test_no_spare_waits_then_retries_and_stops_at_budget(self):
+        cfg, io, item = fixtures.NativeDispatchTests()._finished_dev()
+        meta = item["metadata"]
+        for attempt in (1, 2, 3):
+            meta["mtw_result"] = meta["mtw_ticket"] + ":retry"
+            io.runs["feature"][-1]["status"] = "completed"
+            self.assertEqual(self.runner(io).run()["dispatched"], 0)
+            self.assertEqual(int(meta["mtw_native_retries"]), attempt)
+            if attempt < 3:
+                self.assertNotIn(nd.NEED_HUMAN_LABEL, nd.issue_labels(item))
+                io.now_dt += timedelta(minutes=5 * attempt)
+                self.assertEqual(self.runner(io).run()["dispatched"], 1)
+        self.assertIn(nd.NEED_HUMAN_LABEL, nd.issue_labels(item))
+        self.assertEqual(item["assignee_id"], cfg["tech_lead"])
+
+    def test_intervention_retries_delivery_after_outage_without_replaying_work(self):
+        cfg, io, item = fixtures.NativeDispatchTests()._finished_dev()
+        helpers = feishu.NativeDispatchFeishuIntegrationTests()
+        helpers._wire_agent_owners(io)
+        server = feishu.FakeFeishuServer(fail=True)
+        meta = item["metadata"]
+        ticket = meta["mtw_ticket"]
+        meta.update(mtw_result=ticket + ":human", mtw_human_action=ticket + ":decision")
+        item["title"] = 'Do not mention <at id="all"></at>'
+
+        def run():
+            return self.runner(io, notifier=helpers._make_notifier(self.home, server)).run()
+
+        self.assertEqual(run()["notifications"]["failed"], 1)
+        self.assertIn(nd.NOTICE_KEY, meta)
+        server.fail = False
+        self.assertEqual(run()["notifications"]["sent"], 1)
+        self.assertNotIn(nd.NOTICE_KEY, meta)
+        md = server.requests[-1]["payload"]["card"]["elements"][0]["content"]
+        for text in ("ou_lead", "ou_dev_owner", "需求或验收条件有冲突", "下一步", "dev-run"):
+            self.assertIn(text, md)
+        self.assertNotIn('<at id="all">', md)
+        self.assertEqual(run()["notifications"]["sent"], 0)
+        self.assertEqual(len(io.runs["feature"]), 1)
+        self.assertEqual(sum(c[:2] == ("issue", "assign") for c in io.calls), 1)
+
+    def test_stale_intervention_is_never_resent(self):
+        for change in ("released", "reticketed", "closed"):
+            _, io, item = fixtures.NativeDispatchTests()._finished_dev()
+            meta = item["metadata"]
+            meta["mtw_result"] = meta["mtw_ticket"] + ":human"
+            self.runner(io).run()
+            if change == "released":
+                item["labels"] = [lab for lab in item["labels"] if lab["name"] != nd.NEED_HUMAN_LABEL]
+            elif change == "reticketed":
+                meta["mtw_ticket"] = "new"
+            else:
+                item["status"] = "done"
+            notifier = Mock()
+            self.runner(io, notifier=notifier).run()
+            notifier.notify.assert_not_called()
+
+    def test_checks_exit_status_never_turns_a_cli_error_into_success(self):
+        for boundary in (nd.DispatcherIO(), verify.nv.VerifyIO(workspace_id="w")):
+            for code, state in ((1, "FAILURE"), (8, "PENDING"), (1, "SUCCESS"), (2, "FAILURE")):
+                rows = [dict(name="build", state=state)]
+                reply = subprocess.CompletedProcess([], code, json.dumps(rows), "")
+                with patch("subprocess.run", return_value=reply):
+                    args = ("pr", "checks", "1", "--json", "name,state")
+                    if code == 2 or state == "SUCCESS":
+                        with self.assertRaises(RuntimeError):
+                            boundary.gh(*args)
+                    else:
+                        self.assertEqual(boundary.gh(*args), rows)
+
+    def test_merged_checks_outage_isolated_from_next_issue_then_recovers(self):
+        cfg, io = fixtures.NativeDispatchTests()._merged_issue()
+        io.add_issue("other", labels=("mtw:type:bug", "mtw:source:qabot", "mtw:attempt:0"),
+                     metadata=dict(mtw_native_scope=cfg["native_scope"]))
+        original = io.gh
+
+        def unavailable(*args, **kwargs):
+            if args[:2] == ("pr", "checks"):
+                raise RuntimeError("temporary failure")
+            return original(*args, **kwargs)
+
+        notifier = Mock()
+        notifier.notify.return_value = {"status": "sent"}
+        with patch.object(io, "gh", side_effect=unavailable):
+            first = self.runner(io, notifier=notifier).run()
+            self.assertEqual((first["dispatched"], first["waiting"]), (1, 1))
+            notifier.notify.assert_not_called()
+            io.now_dt += timedelta(minutes=16)
+            self.runner(io, notifier=notifier).run()
+            self.assertEqual(notifier.notify.call_args.kwargs["reason"], "github_read_unavailable")
+        self.assertEqual(self.runner(io).run()["closed"], 1)
+
+    def test_confirmed_merge_can_close_in_same_pass(self):
+        cfg, io = fixtures.NativeDispatchTests()._merged_issue()
+        item = io.issues["bug-same-tree"]
+        meta = item["metadata"]
+        ticket = meta["mtw_ticket"]
+        item["assignee_id"] = "agent-verify"
+        meta.update(mtw_result=ticket + ":awaiting_merge", mtw_native_claim=json.dumps(dict(
+            role="verify", agent="agent-verify", ticket=ticket, state="assigned", run_id="r",
+            stage="mtw:verify:ci", input=meta["mtw_published"])))
+        io.runs[item["id"]] = [dict(id="r", agent_id="agent-verify", status="completed")]
+        self.assertEqual(self.runner(io).run()["closed"], 1)
+        self.assertEqual(item["status"], "done")
+
+    def test_pr_manual_policy_alert_and_mid_pass_capacity(self):
+        for manual in (True, False):
+            cfg = fixtures.make_config()
+            cfg["merge_policy"] = "manual" if manual else "auto"
+            io = fixtures.FakeIO(cfg)
+            io.add_issue("pr", creator_type="member", creator_id=cfg["tech_lead"], labels=("mtw:type:pr",),
+                         metadata=dict(mtw_native_scope=cfg["native_scope"]),
+                         description=f"MTW_PR_REQUEST org/repo#950 dev {fixtures.SHA_COMMIT} nonce")
+            io.gh_responses = {
+                "git/ref/heads/dev": {"object": {"sha": fixtures.SHA_BASE}},
+                ("pr", "view"): dict(number=950, state="OPEN", baseRefName="dev", headRefOid=fixtures.SHA_COMMIT,
+                                     mergeable="MERGEABLE", mergeStateStatus="CLEAN"),
+                ("pr", "checks"): [dict(name="Skill validation", state="SUCCESS")],
+            }
+            notifier = Mock()
+            runner = self.runner(io, notifier=notifier)
+            original = runner._poll_pr_merge_request
+
+            def limit(item):
+                now = int(io.now().timestamp())
+                io.issues["ctrl-1"]["metadata"][PREFIX + "agent-verify"] = json.dumps(dict(
+                    scope=cfg["native_scope"], dispatcher=cfg["dispatcher_agent"], worker="agent-verify",
+                    start=now, until=now + 3600, slots=0))
+                return original(item)
+
+            with patch.object(runner, "_poll_pr_merge_request", side_effect=limit):
+                self.assertEqual(runner.run()["dispatched"], 0)
+            self.assertNotIn(nd.MERGE_SLOT_KEY, io.issues["ctrl-1"]["metadata"])
+            if manual:
+                self.assertEqual(notifier.notify.call_args.kwargs["event_type"], "manual_merge")
+            else:
+                notifier.notify.assert_not_called()

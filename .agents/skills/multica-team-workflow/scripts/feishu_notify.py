@@ -34,6 +34,12 @@ SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 PY_DISPATCH_MARKER = "MTW_NATIVE_PY_DISPATCH 1"
 
 EVENT_STYLE = {
+    "general_quality": ("blue", "[MTW] 质量审计"),
+    "general_commits": ("blue", "[MTW] 提交影响"),
+    "general_release": ("blue", "[MTW] 发版追踪"),
+    "general_daily": ("blue", "[MTW] 项目日报"),
+    "general_weekly": ("blue", "[MTW] 项目周报"),
+    "general_patrol": ("orange", "[MTW] 项目巡检"),
     "need_human": ("red", "🚨 [MTW] 工单需要人工介入"),
     "manual_merge": ("blue", "🔀 [MTW] PR 已通过 CI，等待人工合并"),
     "system_block": ("red", "⛔ [MTW] 调度/系统异常需要人工处理"),
@@ -41,6 +47,23 @@ EVENT_STYLE = {
 }
 
 REASON_HINTS = {
+    "unrecognized_worker_result": "节点返回了未识别的结果。请节点负责人核实最后一次 Run 和票据，确认实际完成的步骤。",
+    "terminal_claim_mismatch": "已结束 Run 与票据归属不一致。请技术负责人核对节点、票据和最后一次运行结果。",
+    "claim_ticket_mismatch": "当前派单记录与票据不匹配。请管理员核对最近一次有效派单，不要手工重跑。",
+    "unfinished_qa_session_creation": "QA 建单结果无法安全恢复。请管理员对照 CONTROL 查找原单，核实创建者、标签和运行记录，避免重复建单。",
+    "duplicate_qa_session_creation": "同一次 QA 派测匹配到多张工单。请管理员确认唯一原单和在途 Run，保留原始证据。",
+    "creation_unknown": "QA 建单结果不明。请管理员按 CONTROL 中的标记核查全部工单和运行记录，不要重复建单。",
+    "github_read_unavailable": "GitHub 读取重试后仍不可用。请管理员检查调度机的网络和仓库读取权限，恢复后由巡检继续。",
+    "github_checks_unavailable": "GitHub 未返回可核实的检查结果。请仓库管理员核对检查读取权限和目标提交的检查记录。",
+    "github_check_pending": "合并后的检查尚未确认。请仓库管理员查看对应提交的检查是否仍在排队或缺少结果。",
+    "merge_file_evidence_pending": "合并后的文件证据不完整。请仓库管理员核实合并提交、父提交和文件树是否可以读取。",
+    "handoff_state_mismatch": "交接中工单发生变化。请技术负责人核对负责人、阶段和最后一次已消费票据，保留现场。",
+    "handoff_ticket_mismatch": "交接记录与当前票据不一致。请技术负责人核对最近 Run 和票据归属，禁止手工重跑。",
+    "handoff_evidence_mismatch": "交接证据与目标阶段不匹配。请技术负责人核对候选版本和审查、验收记录。",
+    "completion_unknown": "关单结果不明。请技术负责人确认是否有人重开工单，核对实际交付结果后处理原单。",
+    "invalid_qa_path": "QA 路径标记不完整。请测试负责人对照功能清单修复原单路径，保留原票据。",
+    "invalid_qa_retry": "QA 暂缓记录损坏。请测试负责人核对原单的等待原因、票据和重试时间。",
+    "required_worker_unavailable": "当前阶段找不到满足同机、工作树或授权要求的节点。请管理员核对该角色的 Runtime、工作树和交付授权。",
     "uncertain_claim_budget_exceeded": "派单确认连续超时，已达最大重试次数，请核查工单负责人与在途 Run。",
     "ci_reject_budget_exhausted": "CI 失败修复已达最大重试次数，请人工排查失败用例或环境问题。",
     "ci_check_policy_human": "PR 的 CI 检查策略无法自动放行（可能缺少预期检查、被跳过或存在未识别检查），请人工核查。",
@@ -65,8 +88,8 @@ REASON_HINTS = {
     "invalid_work_window": "CONTROL 工单中的工作窗口配置格式异常，调度已停止写入，请人工修复。",
     "protection_paused": "检测到额度耗尽或派单队列积压，自动化已触发保护暂停，请核查并在确认恢复后人工解冻。",
     "native_health_protection_pause": "健康检查保护已暂停全部受管自动化，请确认额度与运行队列恢复后再手动恢复。",
-    "all_workers_cooling": "该角色池中所有未手动暂停的节点均已进入冷却期，待处理工单无法继续派发。",
-    "all_workers_unavailable": "该角色池中所有未手动暂停的节点当前离线、冷却或配置异常，待处理工单无法继续派发。",
+    "all_workers_cooling": "该角色的可用节点都处于冷却期。到期后自动恢复派发，如需提前处理请管理员核对备用节点和额度。",
+    "all_workers_unavailable": "没有在线且配置有效的执行节点。请节点负责人核对下列 Runtime 和授权，恢复后巡检会自动派发。",
 }
 
 
@@ -349,6 +372,39 @@ def _default_http_get(url, headers=None, timeout=15):
         raise RuntimeError(f"Feishu network error: {exc.reason}") from None
 
 
+HUMAN_ACTIONS = {
+    "delivery": "已有交付准备记录，但提交结果不明。请节点负责人核对本单工作树的 HEAD、暂存树和远端分支，确认是否已经提交，勿重复提交。",
+    "git_identity": "Git 提交身份未通过检查。请节点负责人核对本机全局个人身份与工作树实际身份，在原单确认已修复，勿公开邮箱。",
+    "pr": "无法唯一确认交付 PR。请技术负责人按目标分支、来源分支和提交版本查明唯一 PR，在原单记录链接，不要重复创建。",
+    "merge": "无法确认合并结果。请技术负责人核对 GitHub PR、目标分支及合并票据，确认实际合并状态后回填原单，禁止重复合并。",
+    "access": "缺少必要授权。请节点负责人核对原单列出的权限，按最小范围授权或明确拒绝，再由技术负责人确认是否继续。",
+    "decision": "需求或验收条件有冲突。请需求负责人在原单选定预期行为，并给出可验证的验收条件。",
+    "workspace": "无法确认工作树或候选版本。请节点负责人保留现场，核对工单目录、分支和未提交修改，确认可继续的版本。",
+    "environment": "执行环境无法自行恢复。请节点负责人核对日志、依赖和服务状态，复跑失败的只读检查并将结果写回原单。",
+}
+
+
+def intervention_hint(reason, metadata, ticket):
+    """Use only ticket-bound codes. Never copy a worker's free text to the group."""
+    if reason.startswith("worker_reported_human:"):
+        raw = metadata.get("mtw_human_action")
+        if isinstance(ticket, str) and ticket and isinstance(raw, str) and raw.startswith(ticket + ":"):
+            hint = HUMAN_ACTIONS.get(raw[len(ticket) + 1:])
+            if hint:
+                return hint
+        role = reason.split(":", 1)[1]
+        return {
+            "dev": "开发节点无法安全继续。请技术负责人核对原单的【需要人工】评论，明确需求、工作树归属或授权范围。",
+            "review": "审查节点无法确认候选版本或评审前提。请技术负责人核对原单、目标分支和候选差异，确认可审版本。",
+            "verify": "验收或交付节点请求介入。请核对验收记录、授权和远端 PR 的实际状态，确认提交、推送或合并是否已经发生。不要重复发布。",
+        }.get(role, _reason_hint(reason))
+    if reason.startswith("transition_human:"):
+        return "失败次数达到上限或结果与阶段不匹配。请技术负责人对照最近一次失败证据和历次返工记录，明确修复方案及复验标准。"
+    if reason.startswith(("invalid_", "incomplete_", "published_", "delivery_record_", "missing_wait_")) and reason not in REASON_HINTS:
+        return "阶段交接证据缺失或不一致。请节点负责人核对原票据、候选版本与实际运行结果，补齐可核实的证据，禁止跳过验收。"
+    return _reason_hint(reason)
+
+
 def _reason_hint(reason):
     if not reason:
         return ""
@@ -380,11 +436,11 @@ def _reason_hint(reason):
         return "工单声明的 Run 无法在平台查到，请人工核查负责人与运行记录。"
     if prefix == "pause_not_confirmed":
         return "自动暂停规则后回读未确认生效，请人工在 Multica 确认自动化状态。"
-    return "请查看 Multica 工单或控制台日志确认原因并处理。"
+    return "自动化无法确认安全的下一步。请技术负责人核对原单的当前阶段、票据和最近 Run，记录阻塞原因与恢复条件。"
 
 
 def _escape_md(text):
-    return str(text or "").replace("\r\n", "\n").strip()
+    return str(text or "").replace("\r\n", "\n").replace("<", "＜").replace(">", "＞").strip()
 
 
 def build_card(*, event_type, repository, branch, reason, mentions, unmapped_names,
@@ -410,6 +466,8 @@ def build_card(*, event_type, repository, branch, reason, mentions, unmapped_nam
         f"**相关人员**：{mention_line}",
         f"**仓库 / 分支**：`{_escape_md(repository)}` (`{_escape_md(branch)}`)",
     ]
+    if event_type.startswith("general_"):
+        lines = lines[1:]
     if issue:
         ident = issue.get("identifier") or issue.get("id") or ""
         ititle = _escape_md(issue.get("title") or "")
@@ -429,7 +487,7 @@ def build_card(*, event_type, repository, branch, reason, mentions, unmapped_nam
         lines.append(f"**触发原因**：`{_escape_md(reason)}`")
     hint = action_hint or _reason_hint(reason)
     if hint:
-        lines.append(f"**说明与建议**：{_escape_md(hint)}")
+        lines.append(f"**下一步**：{_escape_md(hint)}")
     for item in (details or []):
         if item:
             lines.append(f"- {_escape_md(item)}")
@@ -1110,6 +1168,9 @@ def configure(
             multica_app_url is not None,
         ])
 
+        if apply and native_ctx and (has_mutations or test):
+            from workflow_admin import require_operator
+            require_operator(use_cli, native_ctx.get("owner"))
         if enable:
             cfg["enabled"] = True
         if disable:

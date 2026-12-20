@@ -1,0 +1,452 @@
+"""Password-authorized management of one shared MTW project. Never remove remote user accounts."""
+import argparse
+from datetime import datetime, timezone
+import getpass
+import hashlib
+import json
+from pathlib import Path
+import re
+import secrets
+import sys
+import tempfile
+import time
+import warnings
+
+from multica_api import check_scope, cli, load
+from native_autopilots import TITLES
+from native_contract import (CONTROL_HOLDS, DISPATCH_TRIGGERS, MERGE_SLOT_KEY, WORK_WINDOW_KEY, matches_control,
+                             scope_digest, work_window_summary)
+from workflow_admin import project_issues, require_admin
+
+KEY = "MTW_WORKFLOW_KEY_V1 "
+GRANT = "MTW_WORKFLOW_GRANT_V1 "
+SLOT = "MTW_WORKFLOW_SLOT_V1 "
+ROTATION = "MTW_WORKFLOW_ROTATION_V1 "
+REVOKED = "MTW_WORKFLOW_KEY_REVOKED"
+REQUIRED = {"backlog", "todo", "in_progress", "in_review", "done", "cancelled"}
+ACTIONS = ("status", "set-password", "change-password", "revoke", "takeover", "edit", "cleanup")
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def canonical(obj):
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+
+
+def read_password(prompt):
+    require(sys.stdin.isatty(), "密码只能在交互终端输入")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", getpass.GetPassWarning)
+        try:
+            value = getpass.getpass(prompt)
+        except (getpass.GetPassWarning, EOFError):
+            raise ValueError("终端不能安全隐藏输入，已停止") from None
+    require(20 <= len(value) <= 512 and value.strip() == value, "请使用 20 至 512 字符的独立长密码，首尾不能有空格")
+    return value.encode("utf-8")
+
+
+def keypair(password, salt, scope):
+    # Import only on password operations; existing MTW runtimes need no new dependency.
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    require(isinstance(salt, str) and re.fullmatch("[0-9a-f]{32}", salt), "授权盐值异常")
+    seed = hashlib.scrypt(password, salt=bytes.fromhex(salt) + canonical(scope).encode(),
+                          n=2**17, r=8, p=1, maxmem=256*1024*1024, dklen=32)
+    return Ed25519PrivateKey.from_private_bytes(seed)
+
+
+def authenticate(scope, root, password):
+    key = keypair(password, root["salt"], scope)
+    require(secrets.compare_digest(key.public_key().public_bytes_raw().hex(), root["public"]), "授权密码不正确")
+    return key
+
+
+def proof(scope, root, revision, manager):
+    return canonical(dict(purpose="mtw-workflow-manager-v1", scope=scope, root=root["id"],
+                          slot=root["slot"], revision=revision, manager=manager)).encode()
+
+
+def verified_manager(scope, root, slot):
+    from cryptography.exceptions import InvalidSignature
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+    body = slot["content"]
+    if not body.startswith(GRANT):
+        return None
+    try:
+        data = json.loads(body[len(GRANT):])
+        manager = data["manager"]
+        require(isinstance(manager, str) and manager, "接管身份异常")
+        public = Ed25519PublicKey.from_public_bytes(bytes.fromhex(root["public"]))
+        public.verify(bytes.fromhex(data["signature"]), proof(scope, root, slot["revision"], manager))
+        return manager
+    except (InvalidSignature, KeyError, ValueError, TypeError):
+        return None
+
+
+def read_thread(api, control, comment_id):
+    rows = api("issue", "comment", "list", control, "--thread", comment_id, "--full")
+    found = [row for row in rows if row["id"] == comment_id and row["issue_id"] == control]
+    require(len(found) == 1 and type(found[0]["revision"]) is int and found[0]["revision"] > 0
+            and not found[0].get("parent_id") and not found[0].get("content_truncated"), "无法核实授权记录")
+    return found[0]
+
+
+def personal(row, owner):
+    return (row.get("author_id") == owner and row.get("author_type") in ("member", "user")
+            and not row.get("source_task_id") and not row.get("parent_id"))
+
+
+def anchors(api, scope):
+    # Any workspace admin may edit another user's comment. Never trust an edited
+    # key, even when its original author still displays as the installer.
+    result = []
+    for row in api("issue", "comment", "list", scope["control"], "--roots-only"):
+        if not personal(row, scope["owner"]) or not row.get("content", "").startswith(KEY):
+            continue
+        current = read_thread(api, scope["control"], row["id"])
+        if not personal(current, scope["owner"]) or current["revision"] != 1 or not current["content"].startswith(KEY):
+            continue
+        value = json.loads(current["content"][len(KEY):])
+        require(value["scope"] == scope and re.fullmatch("[0-9a-f]{64}", value["public"])
+                and isinstance(value["slot"], str) and value["slot"], "授权记录与当前工作流不符")
+        result.append(dict(value, id=current["id"]))
+    return result
+
+
+def rotation_proof(scope, current, revision, successor):
+    return canonical(dict(purpose="mtw-workflow-rotation-v1", scope=scope, root=current["id"],
+                          slot=current["slot"], revision=revision, successor=successor)).encode()
+
+
+def active_key(api, scope, anchor):
+    """Follow signed transitions from the immutable owner record. Never fall back to an old key."""
+    from cryptography.exceptions import InvalidSignature
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+    current, seen = anchor, set()
+    while True:
+        require(current["slot"] not in seen, "密码轮换记录循环，请原管理员重设")
+        seen.add(current["slot"])
+        slot = read_thread(api, scope["control"], current["slot"])
+        body = slot["content"]
+        if slot["revision"] == 1 and body.startswith(SLOT):
+            return current, slot, None
+        if body.startswith(GRANT):
+            manager = verified_manager(scope, current, slot)
+            return (current, slot, manager) if manager else (None, None, None)
+        require(body.startswith(ROTATION), "授权记录已变化，请原管理员重设")
+        try:
+            record = json.loads(body[len(ROTATION):])
+            successor = record["successor"]
+            public = Ed25519PublicKey.from_public_bytes(bytes.fromhex(current["public"]))
+            public.verify(bytes.fromhex(record["signature"]),
+                          rotation_proof(scope, current, slot["revision"], successor))
+            require(set(successor) == {"actor", "public", "salt", "slot"}
+                    and re.fullmatch("[0-9a-f]{64}", successor["public"])
+                    and re.fullmatch("[0-9a-f]{32}", successor["salt"])
+                    and isinstance(successor["slot"], str) and successor["slot"], "无效后继授权记录")
+        except (InvalidSignature, ValueError, KeyError, TypeError):
+            raise ValueError("密码轮换记录校验失败，请原管理员重设") from None
+        current = dict(successor, id=slot["id"], scope=scope)
+
+
+def roots(api, scope):
+    """Expose only the effective key to cleanup, including its interruption receipts."""
+    records = anchors(api, scope)
+    if not records:
+        return []
+    require(len(records) == 1, "授权记录冲突，请原管理员撤销后重设")
+    key, _, _ = active_key(api, scope, records[0])
+    return [key] if key else []
+
+
+def shared_rule(api, scope, lane):
+    """Only a state toggle on an existing, scoped, installer-created rule."""
+    require(lane in TITLES, "未知的 MTW 规则")
+    result = api("autopilot", "list")
+    listing = result["autopilots"]
+    require(result.get("total", len(listing)) == len(listing), "自动化清单不完整")
+    matches = [r for r in listing if r["project_id"] == scope["project"] and r["title"] == TITLES[lane]]
+    require(len(matches) == 1, "未找到唯一的托管规则")
+    rid = matches[0]["id"]
+    rule = api("autopilot", "get", rid)["autopilot"]
+    marker = DISPATCH_TRIGGERS.get(lane, "MTW_NATIVE_" + lane.upper())
+    expected = dict(id=rid, workspace_id=scope["workspace"], project_id=scope["project"], title=TITLES[lane],
+                    created_by_type="member", created_by_id=scope["owner"], execution_mode="run_only",
+                    assignee_type="agent")
+    require(all(rule.get(k) == v for k, v in expected.items())
+            and rule.get("status") in ("active", "paused") and rule.get("assignee_id")
+            and rule.get("description", "").startswith(marker + " " + scope["native"] + " ")
+            and (lane not in DISPATCH_TRIGGERS or rule["assignee_id"] == scope["dispatcher"]),
+            "自动化身份变化，禁止修改")
+    return dict(id=rid, lane=lane, status=rule["status"], agent=rule["assignee_id"],
+                prompt=hashlib.sha256(rule["description"].encode()).hexdigest())
+
+
+def inspect(api, config, *, owner_action=False, owner_reset=False, lane=None, uninstall=False):
+    actor = api("user", "profile", "get")["id"]
+    require_admin(api("workspace", "member", "list"), actor)
+    project, workspace = config["project"], config["workspace"]
+    bound = api("project", "workflow", "get", project)
+    if bound["uses_default"] and uninstall:
+        from shared_cleanup import detached
+        return detached(api, config, actor)
+    require(not bound["uses_default"], "默认工作流不支持密码委托")
+    wid = bound["workflow"]["id"]
+    workflow = api("workflow", "get", wid)
+    owner = workflow.get("owner_id")
+    require(owner and workflow["id"] == wid and workflow["workspace_id"] == workspace
+            and workflow["name"] == "mtw:QA-Dev-Verify " + project and set(workflow["project_ids"]) == {project},
+            "仅允许操作本项目独占的 MTW 工作流")
+    if owner_action:
+        require(actor == owner, "只有原安装管理员可以首次设置、重置或撤销密码")
+    controls = [r for r in project_issues(config, api) if (r.get("metadata") or {}).get("mtw_dispatcher_id")]
+    require(len(controls) == 1, "无法唯一确认项目 CONTROL")
+    cid = controls[0]["id"]
+    item = api("issue", "get", cid)
+    meta = item.get("metadata") or {}
+    native = meta.get("mtw_native_scope")
+    require(native and matches_control(item, cid, project, native) and item["workspace_id"] == workspace
+            and item.get("creator_type") == "member" and item.get("creator_id") == owner
+            and meta.get("mtw_dispatcher_id") and not meta.get("mtw_admin_transfer"), "CONTROL 与工作流归属不一致")
+    if config.get("control_issue"):
+        require(cid == config["control_issue"] and native == scope_digest(config)
+                and owner == config.get("owner") and meta["mtw_dispatcher_id"] == config["embedded"]["dispatcher_agent"],
+                "本地套件与项目身份不匹配")
+    scope = dict(workspace=workspace, project=project, workflow=wid, owner=owner,
+                 control=cid, native=native, dispatcher=meta["mtw_dispatcher_id"])
+    records = anchors(api, scope)
+    state = dict(actor=actor, scope=scope, workflow=workflow, keys=records, manager=None,
+                 busy=bool(MERGE_SLOT_KEY in meta or any(meta.get(k) for k in CONTROL_HOLDS)))
+    if lane:
+        state["rule"] = shared_rule(api, scope, lane)
+        window = work_window_summary(meta.get(WORK_WINDOW_KEY), now=datetime.now(timezone.utc))
+        state["held"] = (meta.get("mtw_native_activation") in ("paused", "quota_blocked")
+                         or bool(window and (window["state"] != "armed" or window.get("expired"))))
+    if owner_action or (owner_reset and actor == owner) or not records:
+        return state
+    require(len(records) == 1, "授权记录冲突，请原管理员撤销后重设")
+    key, slot, manager = active_key(api, scope, records[0])
+    state.update(keys=[key] if key else [], revision=slot["revision"] if slot else None, manager=manager)
+    return state
+
+
+def create_record(api, scope, body, *, author=None):
+    author = author or scope["owner"]
+    cid = scope["control"]
+    api("issue", "comment", "add", cid, "--content-stdin", stdin=body)
+    rows = api("issue", "comment", "list", cid, "--roots-only")
+    ids = [r["id"] for r in rows if r.get("content") == body and personal(r, author)]
+    require(len(ids) == 1, "未确认授权记录写入，请先检查当前状态")
+    fresh = read_thread(api, cid, ids[0])
+    require(fresh["revision"] == 1 and fresh["content"] == body and personal(fresh, author),
+            "授权记录已变化")
+    return ids[0]
+
+
+def replace(api, scope, cid, revision, body):
+    api("issue", "comment", "update", cid, "--expected-revision", str(revision), "--content-stdin", stdin=body)
+    fresh = read_thread(api, scope["control"], cid)
+    require(fresh["content"] == body and fresh["revision"] == revision + 1, "授权更新未确认，请先查询状态")
+
+
+def edit_plan(workflow, description, order):
+    changes = {}
+    if description is not None:
+        require(description.strip() and len(description) <= 4096, "工作流说明不能为空或超过 4096 字符")
+        changes["description"] = description
+    if order is not None:
+        steps = workflow["steps"]
+        indexed = {step["status_key"]: step for step in steps}
+        require(len(steps) == len(indexed) == len(order) and set(order) == set(indexed)
+                and REQUIRED <= set(order), "只允许调整现有列的顺序，禁止移除、复制或新增状态")
+        require(all((step.get("handler") or {}).get("type", "none") == "none"
+                    and not step.get("next_status_key") for step in steps), "存在额外交接配置，禁止覆盖")
+        changes["steps"] = [indexed[key] for key in order]
+    require(changes, "edit 需要 --description 或 --order")
+    return changes
+
+
+def update_workflow(api, state, changes):
+    if "rule" in changes:
+        rule = state["rule"]
+        api("autopilot", "update", rule["id"], "--status", changes["status"])
+        require(shared_rule(api, state["scope"], rule["lane"]) == dict(rule, status=changes["status"]),
+                "自动化状态未确认，请核查实际状态")
+        return
+    wid = state["scope"]["workflow"]
+    args = ["workflow", "update", wid]
+    if "description" in changes:
+        args.extend(("--description", changes["description"]))
+    with tempfile.TemporaryDirectory() as tmp:
+        if "steps" in changes:
+            path = Path(tmp) / "steps.json"
+            path.write_text(canonical(changes["steps"]), encoding="utf8")
+            args.extend(("--steps-file", str(path)))
+        api(*args)
+    saved = api("workflow", "get", wid)
+    require(saved.get("id") == wid and saved.get("owner_id") == state["scope"]["owner"]
+            and all(saved.get(k) == v for k, v in changes.items()), "修改未能回读确认，请检查工作流")
+
+
+def fingerprint(state, action, changes):
+    relevant = {k: state.get(k) for k in ("scope", "actor", "keys", "revision", "manager")}
+    if action in ("edit", "cleanup"):
+        relevant["workflow"] = state["workflow"]
+        relevant["rule"] = state.get("rule")
+        relevant["held"] = state.get("held")
+    return hashlib.sha256(canonical([action, changes, relevant]).encode()).hexdigest()
+
+
+def manage(config, action, *, api=cli, apply=False, confirm=None, description=None, order=None,
+           lane=None, status=None, target_user=None, whole_workflow=False):
+    require(action in ACTIONS, "未知操作")
+    if action == "cleanup":
+        require((target_user is None and whole_workflow is True) or (bool(target_user) and whole_workflow is False), "清理须明确指定 --target-user 或 --whole-workflow")
+    else:
+        require(target_user is None and not whole_workflow, "清理范围只能用于 cleanup")
+    require(action == "edit" or all(v is None for v in (description, order, lane, status)), "只有 edit 可以修改工作流")
+    require((lane is None and status is None) or (lane in TITLES and status in ("active", "paused")
+            and description is None and order is None), "规则状态须单独修改")
+    checks = dict(owner_action=action == "revoke", owner_reset=action == "set-password",
+                  lane=lane, uninstall=whole_workflow)
+    state = inspect(api, config, **checks)
+    actor, scope = state["actor"], state["scope"]
+    records = state["keys"]
+    is_owner = actor == scope["owner"]
+    if action == "takeover":
+        require(not is_owner, "当前账号已经是原安装管理员")
+    rotate = action == "change-password" or (action == "set-password" and not is_owner)
+    owner_action = action == "revoke" or (action == "set-password" and is_owner)
+    requires_password = (rotate or action in ("takeover", "cleanup")
+                         or (action == "edit" and not is_owner and actor != state["manager"]))
+    if requires_password:
+        require(len(records) == 1, "尚未设置有效授权密码，请联系原安装管理员")
+    if action == "cleanup":
+        from shared_cleanup import plan, execute
+        changes = plan(api, state, target_user)
+    elif lane:
+        require(state["rule"]["status"] != status, "规则已处于目标状态")
+        require(status != "active" or not state["held"], "不能绕过暂停、配额保护或工作窗口")
+        changes = dict(rule=lane, rule_id=state["rule"]["id"], before=state["rule"]["status"], status=status)
+    else:
+        changes = edit_plan(state["workflow"], description, order) if action == "edit" else {}
+    result = dict(action=action, actor=actor, workflow=scope["workflow"], owner=scope["owner"],
+                  enabled=len(records) == 1, requires_password=requires_password)
+    if owner_action or rotate:
+        result["impact"] = ("设置新密码，旧密码和现有接管授权将失效" if action != "revoke"
+                            else "撤销授权密码和现有接管授权")
+    else:
+        result["manager"] = state["manager"]
+    if action == "status":
+        result["order"] = [s["status_key"] for s in state["workflow"]["steps"]]
+        return result
+    if action == "edit":
+        require(not state["busy"], "合并或维护中，请待原流程收尾")
+    expected = fingerprint(state, action, changes)
+    if not apply:
+        issued = str(int(time.time()))
+        token = hashlib.sha256((issued + expected).encode()).hexdigest()
+        return dict(result, changes=changes, confirm=issued + "." + token)
+    issued, _, token = (confirm or "").partition(".")
+    require(issued.isdecimal() and 0 <= time.time() - int(issued) < 600
+            and token == hashlib.sha256((issued + expected).encode()).hexdigest(), "请重新预览并核对目标和账号")
+    if requires_password:
+        previous = read_password("输入当前授权密码：")
+        signer = authenticate(scope, records[0], previous)
+    if action == "set-password" or rotate:
+        first = read_password("设置新授权密码：")
+        if rotate:
+            require(not secrets.compare_digest(previous, first), "新密码不能与当前密码相同")
+        require(secrets.compare_digest(first, read_password("再次输入：")), "两次密码不一致")
+        salt = secrets.token_hex(16)
+        public = keypair(first, salt, scope).public_key().public_bytes_raw().hex()
+        del first
+    if requires_password:
+        del previous
+    current = inspect(api, config, **checks)
+    require(fingerprint(current, action, changes) == expected and (action != "edit" or not current["busy"]),
+            "操作期间角色、授权、工作流或运行状态发生变化")
+    if action == "cleanup":
+        require(plan(api, current, target_user) == changes, "清理目标发生变化，请重新预览")
+        return dict(result, applied=True, cleanup=execute(api, current, changes, signer))
+    if rotate:
+        root, revision = records[0], state["revision"]
+        # Prepare a fresh, unprivileged slot before committing the transition.
+        # A revision conflict leaves only an unreferenced slot, never two active passwords.
+        slot = create_record(api, scope, SLOT + secrets.token_hex(16), author=actor)
+        successor = dict(actor=actor, public=public, salt=salt, slot=slot)
+        signature = signer.sign(rotation_proof(scope, root, revision + 1, successor)).hex()
+        require(fingerprint(inspect(api, config), action, changes) == expected,
+                "改密期间账号、权限或授权记录发生变化")
+        replace(api, scope, root["slot"], revision,
+                ROTATION + canonical(dict(successor=successor, signature=signature)))
+        updated = inspect(api, config)
+        require(updated["keys"] and updated["keys"][0]["slot"] == slot
+                and updated["keys"][0]["public"] == public and updated["manager"] is None, "改密未确认，请先核对授权状态")
+        result.update(enabled=True, manager=None)
+    elif owner_action:
+        for root in records:
+            replace(api, scope, root["id"], 1, REVOKED)
+        if action == "set-password":
+            slot = create_record(api, scope, SLOT + secrets.token_hex(16))
+            create_record(api, scope, KEY + canonical(dict(scope=scope, salt=salt, public=public, slot=slot)))
+        updated = inspect(api, config, owner_action=True)
+        require(len(updated["keys"]) == int(action == "set-password"), "请核对原管理员授权状态")
+        result.update(enabled=bool(updated["keys"]), manager=None)
+    elif action == "takeover":
+        root, revision = records[0], state["revision"]
+        signature = signer.sign(proof(scope, root, revision + 1, actor)).hex()
+        replace(api, scope, root["slot"], revision, GRANT + canonical(dict(manager=actor, signature=signature)))
+        require(inspect(api, config)["manager"] == actor, "接管未确认")
+        result["manager"] = actor
+    else:
+        update_workflow(api, state, changes)
+    return dict(result, applied=True)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("action", choices=ACTIONS)
+    parser.add_argument("--state-dir", type=Path)
+    parser.add_argument("--workspace")
+    parser.add_argument("--project")
+    parser.add_argument("--profile")
+    parser.add_argument("--description")
+    cleanup = parser.add_mutually_exclusive_group()
+    cleanup.add_argument("--target-user", help="仅归档 self 或指定工作区成员 UUID 名下的本项目执行节点")
+    cleanup.add_argument("--whole-workflow", action="store_true", help="卸载当前项目的整套共享工作流")
+    parser.add_argument("--rule", choices=sorted(TITLES))
+    parser.add_argument("--rule-status", choices=("active", "paused"))
+    parser.add_argument("--order", help="现有状态键的完整顺序，以英文逗号分隔")
+    parser.add_argument("--apply", action="store_true")
+    parser.add_argument("--confirm")
+    args = parser.parse_args(argv)
+    if args.state_dir:
+        if args.workspace or args.project or args.profile:
+            parser.error("原套件和显式工作区参数不能混用")
+        config = load(args.state_dir / "native.json")
+    else:
+        if not args.workspace or not args.project:
+            parser.error("指定 --state-dir 或 --workspace 和 --project")
+        config = dict(workspace=args.workspace, project=args.project, profile=args.profile)
+    check_scope(config)
+    print(json.dumps(manage(config, args.action, apply=args.apply, confirm=args.confirm,
+                            description=args.description, order=args.order.split(",") if args.order else None,
+                            lane=args.rule, status=args.rule_status, target_user=args.target_user,
+                            whole_workflow=args.whole_workflow),
+                     ensure_ascii=False, indent=2))
+
+
+def entry(argv=None):
+    try:
+        main(argv)
+    except ImportError:
+        sys.exit("加密依赖不可用，请按 README 使用独立环境安装 requirements-workflow-access.txt")
+    except (ValueError, RuntimeError, OSError, KeyError, TypeError) as exc:
+        sys.exit(str(exc))
+
+
+if __name__ == "__main__":
+    entry()

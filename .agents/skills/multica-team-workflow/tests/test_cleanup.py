@@ -33,15 +33,20 @@ class Cleanup(unittest.TestCase):
                                   qa_engines="codex", dev_engines="", review_engines="", verify_engines="")
         self.config = setup.install(args)
         self.node = self.config["agents"][0]
-        self.node["agent_id"] = "agent"
+        self.node.update(agent_id="agent", role="Dispatchbot")
+        self.config.update(installation_mode="admin", embedded={"dispatcher_agent":"agent"})
+        self.account = "owner"
+        self.workspace_role = "admin"
         self.config.update(owner="owner", bindings={self.node["agent_name"]: "runtime"})
         self.manifest = self.home / "local-node-alice.json"
         self.manifest.write_text(json.dumps(self.config), encoding="utf-8")
+        (self.home / "native.json").write_text(json.dumps(self.config), encoding="utf-8")
         self.remote = [dict(id="agent", name=self.node["agent_name"], owner_id="owner", runtime_id="runtime",
-                            instructions=Path(self.node["instructions"]).read_text(encoding="utf-8"),
+                            workspace_id="ws", instructions=setup.scope_marker(self.config, self.node["agent_name"], "dispatch"),
                             status="idle", permission_mode="private", archived_at=None)]
         self.labels = {"label": dict(id="label", name="mtw:type:bug")}
         self.autos = {"auto": dict(id="auto", title="QA intake p", project_id="p", description="owned intake",
+                                  workspace_id="ws", created_by_type="member", created_by_id="owner",
                                   assignee_id="agent", execution_mode="run_only")}
         self.ledger = Ledger(self.home, self.config)
         self.ledger.record("label", "label", "mtw:type:bug")
@@ -59,8 +64,10 @@ class Cleanup(unittest.TestCase):
 
     def cli(self, *args, **kwargs):
         self.calls.append(args)
+        if args == ("workspace", "member", "list"):
+            return [dict(user_id=self.account, role=self.workspace_role)]
         if args == ("user", "profile", "get"):
-            return {"id": "owner"}
+            return {"id": self.account}
         if args[:2] == ("agent", "list"):
             return copy.deepcopy(self.remote)
         if args[:2] == ("agent", "update"):
@@ -89,6 +96,41 @@ class Cleanup(unittest.TestCase):
 
     def mutations(self):
         return [a for a in self.calls if a[1] in {"delete", "update", "archive", "set"}]
+
+    def test_cleanup_rejects_member_other_admin_and_revoked_owner(self):
+        for account, role in (("other", "admin"), ("other", "owner"), ("owner", "member"), ("owner", "guest")):
+            self.account, self.workspace_role = account, role
+            for self.args.apply in (False, True):
+                with self.subTest(account=account, role=role, apply=self.args.apply), self.assertRaises(ValueError):
+                    c.cleanup(self.args)
+        self.assertFalse(self.mutations())
+        self.assertTrue(self.manifest.exists())
+
+    def test_forged_local_owner_cannot_delete_remote_installation(self):
+        self.account = "other"
+        for path in (self.manifest, self.home / "native.json", self.home / "team.json", self.home / "resources.json"):
+            data = json.loads(path.read_text(encoding="utf8"))
+            data["owner"] = self.account
+            path.write_text(json.dumps(data), encoding="utf8")
+        self.args.apply = True
+        with self.assertRaisesRegex(ValueError, "Dispatch 归属"):
+            c.cleanup(self.args)
+        self.assertFalse(self.mutations())
+
+    def test_revocation_before_apply_and_foreign_rule_block_all_changes(self):
+        self.args.apply = True
+        def revoke(*a):
+            plan = original(*a)
+            self.workspace_role = "member"
+            return plan
+        original = c.build_plan
+        with patch.object(c, "build_plan", side_effect=revoke), self.assertRaises(ValueError):
+            c.cleanup(self.args)
+        self.workspace_role = "admin"
+        self.autos["auto"]["created_by_id"] = "other"
+        with self.assertRaises(ValueError):
+            c.cleanup(self.args)
+        self.assertFalse(self.mutations())
 
     def test_preview_has_no_mutations_and_removes_nothing(self):
         before = {str(p.relative_to(self.home)): p.read_bytes() for p in self.home.rglob("*") if p.is_file()}
@@ -126,7 +168,7 @@ class Cleanup(unittest.TestCase):
 
     def test_control_issue_deletion_accepts_current_cli_not_found_on_readback(self):
         self.ledger.record("control_issue", "control", "Native dispatch", description="owned")
-        control = dict(id="control", project_id="p", title="Native dispatch", description="owned")
+        control = dict(id="control", project_id="p", title="Native dispatch", description="owned", creator_type="member", creator_id="owner")
         base = self.cli
         deleted = []
 
@@ -240,8 +282,11 @@ class Cleanup(unittest.TestCase):
         other=dict(id="second",name=node_["agent_name"],owner_id="owner",runtime_id="runtime",status="idle",permission_mode="private",
                    instructions=Path(node_["instructions"]).read_text(encoding="utf-8"),archived_at=None)
         self.remote.append(other)
-        c.cleanup(argparse.Namespace(state_dir=str(home),repo_dir=str(self.repo),profile=None,apply=True))
-        self.assertFalse(home.exists())
+        for apply in (False, True):
+            with self.assertRaisesRegex(ValueError, "原安装管理员"):
+                c.cleanup(argparse.Namespace(state_dir=str(home),repo_dir=str(self.repo),profile=None,apply=apply))
+        self.assertTrue(home.exists())
+        self.assertFalse(self.mutations())
         self.assertTrue(self.home.exists())
         self.assertIsNone(self.remote[0]["archived_at"])
         self.assertTrue(self.labels)
@@ -320,7 +365,7 @@ class Cleanup(unittest.TestCase):
         self.assertFalse(container.exists())
         self.assertTrue(container.parent.is_dir())
 
-    def test_locked_parent_log_retries_locally_after_cache_removal(self):
+    def test_locked_parent_log_restores_ownership_for_authorized_retry(self):
         log = self.home.parent / "issue-workspace-tests.log"
         log.write_text("test output")
         unlink = Path.unlink
@@ -333,14 +378,14 @@ class Cleanup(unittest.TestCase):
         self.args.apply = True
         with patch.object(Path, "unlink", locked), self.assertRaisesRegex(PermissionError, "locked test log"):
             c.cleanup(self.args)
-        self.assertFalse(self.home.exists())
+        self.assertTrue(self.manifest.exists())
         self.calls.clear()
         args = ["--mode", "cleanup", "--state-dir", str(self.home), "--non-interactive", "--set", "default"]
         wizard.main(args)
         self.assertTrue(log.is_file())
         wizard.main(args + ["--apply"])
         self.assertFalse(self.home.parent.parent.exists())
-        self.assertEqual(self.calls, [])
+        self.assertIn(("workspace", "member", "list"), self.calls)
 
     def test_preserve_custom_files_and_log_named_directory(self):
         cache = self.home.parent
@@ -394,7 +439,7 @@ class Cleanup(unittest.TestCase):
 
     def test_only_created_workflow_is_unbound_and_deleted(self):
         self.ledger.record("workflow", "workflow", "QA-Dev-Verify p", restore="default")
-        workflows = {"workflow": dict(id="workflow", name="QA-Dev-Verify p", project_ids=["p"], owner_id="owner")}
+        workflows = {"workflow": dict(id="workflow", name="QA-Dev-Verify p", workspace_id="ws", project_ids=["p"], owner_id="owner")}
         bound = ["workflow"]
         base = self.cli
         changes = []

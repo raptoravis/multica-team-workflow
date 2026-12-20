@@ -1,8 +1,10 @@
 """Install native dispatch and feature scan schedules. Never run a scheduler here."""
 
+import json
 from pathlib import Path
+import tempfile
 
-from multica_api import load
+from multica_api import load, parallel_reads
 from native_contract import DISPATCH_TRIGGERS, scope_digest
 from resources import SCOPE, save
 from setup_workflow import matches_scope
@@ -37,18 +39,45 @@ def execution_history(api, rule_id):
     return rows
 
 
+def add_trigger(api, ap_id, spec):
+    if "filters" not in spec:
+        api("autopilot", "trigger-add", ap_id, "--kind", "schedule", "--cron", spec["cron"], "--timezone", "Asia/Shanghai")
+        return
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "filters.json"
+        path.write_text(json.dumps(spec["filters"]), encoding="utf8")
+        # Never log or persist the webhook credentials returned at creation.
+        api("autopilot", "trigger-add", ap_id, "--kind", "webhook", "--event-filters-file", str(path))
+
+
 def validate_schedule(triggers, spec):
+    if "filters" in spec:
+        if (not isinstance(triggers, list) or len(triggers) != 1 or not isinstance(triggers[0], dict)
+                or triggers[0].get("kind") != "webhook" or triggers[0].get("enabled") is not True
+                or triggers[0].get("event_filters") != spec["filters"]):
+            raise ValueError("Generalbot Webhook 触发条件发生变化")
+        return
     if (not isinstance(triggers, list) or len(triggers) != 1 or not isinstance(triggers[0], dict)
             or triggers[0].get("enabled") is not True or triggers[0].get("kind", "schedule") != "schedule"
             or triggers[0].get("cron_expression") != spec["cron"] or triggers[0].get("timezone") != "Asia/Shanghai"):
         raise ValueError("Native dispatch trigger changed; preserve it for review")
 
 
+GENERAL_RULES = {
+    "general_patrol": ("项目巡检", "0,30 * * * *"),
+    "general_daily": ("项目日报", "0 10 * * *"),
+    "general_weekly": ("项目周报", "10 10 * * 1"),
+    "general_quality": ("质量审计", "15 9 * * *"),
+    "general_commits": ("提交监听", None),
+    "general_release": ("发版追踪", None),
+}
+
 TITLES = {
+    **{lane: "mtw:Generalbot" + title for lane, (title, _) in GENERAL_RULES.items()},
     "dev": "mtw:Dispatchbot派发Dev",
     "qa": "mtw:Dispatchbot派发QA",
     "scan": "mtw:Scanbot功能扫描",
-    "test": "mtw:Testbot测试",
+    "test": "mtw:Testbot生成测试用例",
     "ci": "mtw:CI失败Dev修复",
 }
 
@@ -68,7 +97,7 @@ def known_titles(lane, project):
     elif lane == "scan":
         names.update(("Scanbot功能扫描自动化", "mtw-Scanbot功能扫描自动化", "mtw:Scanbot功能扫描自动化"))
     elif lane == "test":
-        names.update(("mtw-Testbot测试自动化", "mtw:Testbot测试自动化"))
+        names.update(("mtw-Testbot测试", "mtw:Testbot测试", "mtw-Testbot测试自动化", "mtw:Testbot测试自动化"))
     elif lane == "ci":
         names.update(("mtw-CI失败修复自动化", "mtw:CI失败修复自动化"))
     return names
@@ -78,6 +107,10 @@ def dev_prompt(scope: str) -> str:
     return DISPATCH_TRIGGERS["dev"] + " " + scope + " Execute one bounded native pass using your installed instructions."
 
 
+def qa_prompt(scope):
+    return DISPATCH_TRIGGERS["qa"] + " " + scope + " Select an available QA bot, dispatch one play session, and follow its reports using your installed instructions."
+
+
 def dispatch_specs(config):
     scope = scope_digest(config)
     return {
@@ -85,7 +118,7 @@ def dispatch_specs(config):
                     prompt=dev_prompt(scope),
                     cron=f"*/{DEV_INTERVAL_MINUTES} * * * *", legacy_crons=("* * * * *", "*/10 * * * *"), state_key="autopilot_id"),
         "qa": dict(title=TITLES["qa"],
-                   prompt=DISPATCH_TRIGGERS["qa"] + " " + scope + " Select an available QA bot, dispatch one play session, and follow its reports using your installed instructions.",
+                   prompt=qa_prompt(scope),
                    cron="7,37 * * * *", legacy_crons=("0 */2 * * *", "*/30 * * * *"), state_key="qa_autopilot_id"),
     }
 
@@ -106,7 +139,38 @@ def rule_specs(config):
               prompt=DISPATCH_TRIGGERS["ci"] + " " + scope_digest(config) +
                      " Inspect only failed push workflows at the target branch tip. Never intake pull request failures.",
               state_key="ci_autopilot_id")
-    return dict(dispatch_specs(config), scan=scan, test=test, ci=ci)
+    specs = dict(dispatch_specs(config), scan=scan, test=test, ci=ci)
+    if config.get("general_enabled"):
+        for lane, (_, cron) in GENERAL_RULES.items():
+            if config.get("general_version", 1) < 2 and lane in ("general_quality", "general_commits", "general_release"):
+                continue
+            if not cron and not config["repository"].startswith("github.com/"):
+                continue
+            specs[lane] = dict(title=TITLES[lane], cron=cron, state_key=lane + "_autopilot_id",
+                               prompt=f"MTW_NATIVE_{lane.upper()} {scope_digest(config)} {TITLES[lane]}")
+            if not cron:
+                repo = dict(path="repository.full_name", op="equals", value=config["repository"].split("/", 1)[1])
+                if lane == "general_commits":
+                    event = dict(event="push", conditions=[repo,
+                                 dict(path="ref", op="equals", value="refs/heads/" + config["branch"]),
+                                 dict(path="deleted", op="equals", value=False)])
+                else:
+                    event = dict(event="workflow_run", actions=["completed"], conditions=[repo,
+                                 dict(path="workflow_run.head_branch", op="equals", value=config["branch"])])
+                specs[lane]["filters"] = [event]
+    return specs
+
+
+def general_rule_matches(state, lane, rule):
+    """Read-only reports and lifecycle operations share the same pinned identity."""
+    spec = rule_specs(state).get(lane)
+    agent = next((n.get("agent_id") for n in state["agents"] if n.get("role") == "Generalbot"), None)
+    if not spec or not agent or not state.get(spec["state_key"]):
+        return False
+    expected = dict(id=state[spec["state_key"]], workspace_id=state["workspace"], project_id=state["project"],
+                    execution_mode="run_only", assignee_type="agent", assignee_id=agent, created_by_type="member",
+                    created_by_id=state["owner"], description=spec["prompt"], title=spec["title"])
+    return all(rule.get(k) == v for k, v in expected.items())
 
 
 def discover_dispatcher(config, members, agents, api):
@@ -166,14 +230,9 @@ def discover_dispatcher(config, members, agents, api):
         return None
     if visible.get("owner_id") != account or not matches_scope(config, visible, "dispatch"):
         raise ValueError("Dispatch 归属或项目范围不匹配，无法自动授权")
-    # Rule descriptions and MTW_SCOPE can both be supplied by an ordinary member.
-    # Only the server's project lead or workspace administrators can qualify.
     if member.get("role") not in {"admin", "owner"}:
-        projects = [p for p in api("project", "list") if p["id"] == config["project"]
-                    and p["workspace_id"] == config["workspace"] and not p.get("archived_at")]
-        if len(projects) != 1 or projects[0].get("lead_type") != "member" or projects[0].get("lead_id") != account:
-            print("无法确认调度账号的管理身份。核实账号后可用 --allow-dispatcher 明确授权。")
-            return None
+        print("派单账号不是工作区管理员或所有者，不自动授权。")
+        return None
     return dict(account=account, agent_id=agent_id, schedules=schedules)
 
 
@@ -185,14 +244,17 @@ def plan_rules(home, config, old, api):
     ledger = load(path) if path.exists() else {}
     if ledger and any(ledger.get(k) != config[k] for k in SCOPE):
         raise ValueError("Resource ledger belongs to another installation")
-    listed = api("autopilot", "list")["autopilots"]
+    listing = api("autopilot", "list")
+    listed = listing["autopilots"]
+    if listing.get("total", len(listed)) != len(listed):
+        raise ValueError("Incomplete Autopilot inventory")
     dispatcher = next((a.get("agent_id") for a in old.get("agents", [])), None)
     scanner = next((a.get("agent_id") for a in old.get("agents", []) if a.get("role") == "Scanbot"), None)
     test_agent = next((a.get("agent_id") for a in old.get("agents", []) if a.get("role") == "Testbot"), None)
+    general_agent = next((a.get("agent_id") for a in old.get("agents", []) if a.get("role") == "Generalbot"), None)
     plans = {}
     for lane, spec in rule_specs(config).items():
         names = known_titles(lane, config["project"])
-        assignee = scanner if lane == "scan" else test_agent if lane == "test" else dispatcher
         records = [e for e in ledger.get("created", [])
                    if e["kind"] == "autopilot" and e["name"] in names]
         ids = {e["id"] for e in records}
@@ -206,30 +268,47 @@ def plan_rules(home, config, old, api):
                and (a.get("title") in names or (a.get("description") or "").startswith(prefix)) for a in listed):
             raise ValueError("A native dispatcher already owns this project; reuse its recorded identity")
         record = next((e for e in records if e["id"] == pinned), None)
-        data = api("autopilot", "get", pinned) if pinned else None
-        if data:
-            ap = data["autopilot"]
-            if (ap.get("id") != pinned or ap.get("project_id") != config["project"]
-                    or ap.get("execution_mode") != "run_only" or ap.get("status") not in {"active", "paused"}):
-                raise ValueError("Native Autopilot identity changed")
-            same_target = (ap.get("description") == spec["prompt"] and assignee
-                           and ap.get("assignee_id") == assignee and ap.get("assignee_type", "agent") == "agent")
-            desired = ap.get("title") == spec["title"] and same_target
-            if lane == "scan" and (not same_target or ap.get("title") not in names):
-                raise ValueError("Native Scanbot Autopilot identity changed")
-            if lane == "test" and (not same_target or ap.get("title") not in names):
-                raise ValueError("Native Testbot Autopilot identity changed")
-            if lane == "ci" and (not same_target or ap.get("title") not in names or ap.get("created_by_id") != config["owner"]
-                                  or ap.get("created_by_type") != "member"):
-                raise ValueError("Native CI repair Autopilot identity changed")
-            recorded = (record and ap.get("title") == record["name"]
-                        and all(ap.get(k) == v for k, v in record["details"].items()))
-            # Exact referenced IDs can retain known older display names; they
-            # must still match this lane's scope prompt and Dispatcher identity.
-            pinned_identity = old.get(spec["state_key"]) == pinned and ap.get("title") in names and same_target
-            if not (desired or recorded or pinned_identity):
-                raise ValueError("Native Autopilot identity changed; do not adopt a repurposed rule")
-        plans[lane] = dict(spec=spec, id=pinned, record=record, data=data)
+        plans[lane] = dict(spec=spec, id=pinned, record=record, data=None)
+
+    details = parallel_reads({
+        lane: lambda rid=plan["id"]: api("autopilot", "get", rid)
+        for lane, plan in plans.items() if plan["id"]
+    })
+    for lane, data in details.items():
+        plan = plans[lane]
+        spec, pinned, record = plan["spec"], plan["id"], plan["record"]
+        names = known_titles(lane, config["project"])
+        assignee = (general_agent if lane in GENERAL_RULES else scanner if lane == "scan"
+                    else test_agent if lane == "test" else dispatcher)
+        if not data:
+            raise ValueError("Missing recorded native Autopilot: " + lane)
+        ap = data["autopilot"]
+        if (ap.get("id") != pinned or ap.get("project_id") != config["project"]
+                or ap.get("execution_mode") != "run_only" or ap.get("status") not in {"active", "paused"}):
+            raise ValueError("Native Autopilot identity changed")
+        if ap.get("created_by_type") != "member" or ap.get("created_by_id") != config["owner"]:
+            raise ValueError("Native Autopilot owner changed; only the original administrator may update")
+        same_target = (ap.get("description") == spec["prompt"] and assignee
+                       and ap.get("assignee_id") == assignee and ap.get("assignee_type", "agent") == "agent")
+        desired = ap.get("title") == spec["title"] and same_target
+        if lane in GENERAL_RULES and data["triggers"]:
+            validate_schedule(data["triggers"], spec)
+        if lane in GENERAL_RULES and not desired:
+            raise ValueError("Native Generalbot Autopilot identity changed")
+        if lane == "scan" and (not same_target or ap.get("title") not in names):
+            raise ValueError("Native Scanbot Autopilot identity changed")
+        if lane == "test" and (not same_target or ap.get("title") not in names):
+            raise ValueError("Native Testbot Autopilot identity changed")
+        if lane == "ci" and (not same_target or ap.get("title") not in names):
+            raise ValueError("Native CI repair Autopilot identity changed")
+        recorded = (record and ap.get("title") == record["name"]
+                    and all(ap.get(k) == v for k, v in record["details"].items()))
+        # Exact referenced IDs can retain known older display names; they
+        # must still match this lane's scope prompt and Dispatcher identity.
+        pinned_identity = old.get(spec["state_key"]) == pinned and ap.get("title") in names and same_target
+        if not (desired or recorded or pinned_identity):
+            raise ValueError("Native Autopilot identity changed; do not adopt a repurposed rule")
+        plan["data"] = data
     return plans
 
 
@@ -255,8 +334,10 @@ def new_ci_enabled(plans, old):
 
 
 def install_rules(home, state, old, plans, dispatcher, scanner, ledger, api, *, quota_blocked=False, resume=False,
-                  transfer=None, test_agent=None):
+                  transfer=None, test_agent=None, general_agent=None):
     """Migrate in place, preserve each pause, and enable only after all rules validate."""
+    if transfer is not None:
+        raise ValueError("禁止通过移交记录接管自动化")
     if resume:
         allowed = {plans["qa"]["id"]}
         if set(old.get("activation", {}).get("paused_qa_autopilot_ids", [])) - allowed:
@@ -270,7 +351,7 @@ def install_rules(home, state, old, plans, dispatcher, scanner, ledger, api, *, 
             if dev_id != plans["dev"]["id"]:
                 raise ValueError("Quota-paused Dev rule identity changed")
             resume_ids.add(dev_id)
-        for lane in ("scan", "test", "ci"):
+        for lane in ("scan", "test", "ci", *GENERAL_RULES):
             paused_id = activation.get(f"paused_{lane}_autopilot_id")
             if paused_id:
                 if lane not in plans or paused_id != plans[lane]["id"]:
@@ -282,13 +363,17 @@ def install_rules(home, state, old, plans, dispatcher, scanner, ledger, api, *, 
         if data:
             fresh = api("autopilot", "get", plan["id"])
             if any(fresh["autopilot"].get(k) != data["autopilot"].get(k)
-                   for k in ("id", "project_id", "title", "description", "assignee_id", "execution_mode")):
+                   for k in ("id", "project_id", "title", "description", "assignee_id", "execution_mode",
+                             "created_by_type", "created_by_id")):
                 raise ValueError("Native Autopilot identity changed after preview")
             data = fresh
         initial = data["autopilot"]["status"] if data else None
         if lane == "ci" and (not data or not data["triggers"]) and not new_ci_enabled(plans, old):
             initial = "paused"
-        assignee = scanner if lane == "scan" else test_agent if lane == "test" else dispatcher
+        assignee = (general_agent if lane in GENERAL_RULES else scanner if lane == "scan"
+                    else test_agent if lane == "test" else dispatcher)
+        if not assignee:
+            raise ValueError("Missing Autopilot agent for " + lane)
         desired = dict(assignee_id=assignee, description=spec["prompt"], execution_mode="run_only")
         if data is None:
             ledger.begin("autopilot", spec["title"], **desired)
@@ -319,8 +404,8 @@ def install_rules(home, state, old, plans, dispatcher, scanner, ledger, api, *, 
                 api("autopilot", "update", ap_id, "--title", spec["title"])
             data = api("autopilot", "get", ap_id)
             ap, triggers = data["autopilot"], data["triggers"]
-        if lane == "ci" and (ap.get("created_by_id") != state["owner"] or ap.get("created_by_type") != "member"):
-            raise ValueError("Native CI repair Autopilot owner changed")
+        if ap.get("created_by_id") != state["owner"] or ap.get("created_by_type") != "member":
+            raise ValueError("Native Autopilot owner changed")
         if (ap.get("id") != ap_id or ap.get("project_id") != state["project"]
                 or ap.get("title") != spec["title"] or any(ap.get(k) != v for k, v in desired.items())):
             raise ValueError("Native Autopilot update was not confirmed")
@@ -330,9 +415,9 @@ def install_rules(home, state, old, plans, dispatcher, scanner, ledger, api, *, 
         if not triggers:
             if ap.get("status") != "paused":
                 raise ValueError("Autopilot pause was not confirmed before scheduling")
-            api("autopilot", "trigger-add", ap_id, "--kind", "schedule", "--cron", spec["cron"], "--timezone", "Asia/Shanghai")
+            add_trigger(api, ap_id, spec)
             triggers = api("autopilot", "get", ap_id)["triggers"]
-        elif (len(triggers) == 1 and triggers[0]["enabled"]
+        elif ("filters" not in spec and len(triggers) == 1 and triggers[0]["enabled"]
               and triggers[0]["timezone"] == "Asia/Shanghai"
               and triggers[0]["cron_expression"] in (
                   spec.get("legacy_crons") or ((spec["legacy_cron"],) if "legacy_cron" in spec else ())
@@ -345,28 +430,18 @@ def install_rules(home, state, old, plans, dispatcher, scanner, ledger, api, *, 
             update_pauses.add(old.get("autopilot_id"))
         enable = not quota_blocked and not old.get("operator_hold") and ((resume and ap_id in resume_ids)
                                        or initial in (None, "active") or ap_id in update_pauses)
-        if transfer:
-            if ap.get("created_by_id") != state["owner"] or ap.get("created_by_type") != "member":
-                raise ValueError("New automation creator does not match the incoming administrator")
-            enable = not quota_blocked and not old.get("operator_hold") and lane in transfer["active"]
-            if lane in transfer.get("held_lanes", []):
-                held = state.setdefault("pause_protection", {"paused_here": []})["paused_here"]
-                if ap_id not in held:
-                    held.append(ap_id)
-            if lane in transfer["quota_paused"]:
-                activation = state["activation"]
-                if lane == "qa":
-                    activation["paused_qa_autopilot_ids"] = [ap_id]
-                else:
-                    activation["paused_" + ("dispatch" if lane == "dev" else lane) + "_autopilot_id"] = ap_id
         prepared.append((ap_id, enable, dict(desired, title=spec["title"], project_id=state["project"])))
     def matches(ap_id, current, expected):
         return current.get("id") == ap_id and all(current.get(k) == v for k, v in expected.items())
     try:
         # Validate the whole set before activating any entry, then check
         # again immediately before each status write.
+        confirmed = parallel_reads({
+            ap_id: lambda rid=ap_id: api("autopilot", "get", rid)["autopilot"]
+            for ap_id, _, _ in prepared
+        })
         for ap_id, _, expected in prepared:
-            current = api("autopilot", "get", ap_id)["autopilot"]
+            current = confirmed[ap_id]
             if not matches(ap_id, current, expected):
                 raise ValueError("Native Autopilot identity changed before activation")
         for ap_id, enable, expected in prepared:
@@ -376,6 +451,9 @@ def install_rules(home, state, old, plans, dispatcher, scanner, ledger, api, *, 
             status = "active" if enable else "paused"
             if current["status"] != status:
                 api("autopilot", "update", ap_id, "--status", status)
+                saved = api("autopilot", "get", ap_id)["autopilot"]
+                if not matches(ap_id, saved, expected) or saved.get("status") != status:
+                    raise ValueError("Native Autopilot activation not confirmed")
     except Exception as error:
         pending = []
         for ap_id, _, expected in prepared:

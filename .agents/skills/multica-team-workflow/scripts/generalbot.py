@@ -1,0 +1,475 @@
+"""Project-scoped read models for Generalbot. No ticket or workflow writes."""
+import argparse
+from collections import Counter
+from datetime import datetime, timedelta, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+
+from feishu_notify import _reason_hint
+import general_delivery as delivery
+import general_followup as followup
+import general_quality as quality
+import general_metrics
+from installation_lock import installation_lock
+from multica_api import check_scope, cli, load, parallel_reads
+from native_autopilots import GENERAL_RULES, general_rule_matches, rule_specs
+from native_contract import CONTROL_LABEL, matches_control, parse_candidate, scope_digest
+from setup_workflow import matches_scope
+
+CST = timezone(timedelta(hours=8))
+FIELDS = ("id,identifier,project_id,workspace_id,title,description,status,status_category,labels,metadata,"
+          "created_at,updated_at,last_activity_at,due_date,blocked_count")
+PAGE = 30
+
+
+def period(mode, now):
+    now = now.astimezone(CST)
+    today = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    if mode == "efficiency":
+        return now - timedelta(days=7), now
+    if mode == "weekly":
+        end = today - timedelta(days=today.weekday())
+        return end - timedelta(days=7), end
+    if mode == "daily":
+        return today - timedelta(days=1), today
+    return today, now
+
+
+def stamp(value):
+    if value:
+        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if dt.tzinfo:
+            return dt.astimezone(CST)
+    raise ValueError("缺少带时区的工单时间")
+
+
+def project_issues(state, api):
+    rows = {}
+    total = None
+    while True:
+        page = api("issue", "list", "--project", state["project"], "--include-closed", "--fields", FIELDS,
+                   "--sort", "created_at", "--direction", "asc", "--limit", "100", "--offset", str(len(rows)))
+        if total is None:
+            total = page["total"]
+        if total != page["total"] or page["offset"] != len(rows):
+            raise ValueError("工单分页发生变化，停止汇总")
+        for row in page["issues"]:
+            if (row["project_id"] != state["project"] or row["workspace_id"] != state["workspace"]
+                    or row["id"] in rows):
+                raise ValueError("工单范围或分页重复")
+            rows[row["id"]] = row
+        if not page["has_more"]:
+            if len(rows) != total:
+                raise ValueError("工单数量未核齐")
+            return list(rows.values())
+        if not page["issues"] or len(rows) >= total:
+            raise ValueError("工单分页不完整")
+
+
+def snapshot(state, api):
+    jobs = {
+        "issues": lambda: project_issues(state, api),
+        "control": lambda: api("issue", "get", state["control_issue"]),
+        "agents": lambda: api("agent", "list"),
+        "runtimes": lambda: api("runtime", "list"),
+        "rules": lambda: api("autopilot", "list"),
+    }
+    data = parallel_reads(jobs)
+    control = data["control"]
+    if not matches_control(control, state["control_issue"], state["project"], scope_digest(state)):
+        raise ValueError("CONTROL 与当前套件不符")
+    return data
+
+
+def health(state, data, now):
+    agents = {a["id"]: a for a in data["agents"]}
+    runtimes = {r["id"]: r for r in data["runtimes"]}
+    admins = {n["role"][:-3].lower(): n["agent_id"] for n in state["agents"]}
+    roster = {aid: role for role in ("dev", "review", "verify", "qa") for aid in state[role]}
+    roster.update({aid: role for role, aid in admins.items()})
+    faults = []
+    nodes = {}
+    for aid, role in roster.items():
+        a = agents.get(aid)
+        if not a or not matches_scope(state, a, role):
+            faults.append(f"{role} 节点不可见或范围不符")
+            continue
+        rt = runtimes.get(a.get("runtime_id"), {})
+        nodes[a["name"]] = [a["status"], rt.get("status", "unknown")]
+        if rt.get("status") != "online" or a["status"] in ("error", "failed", "offline"):
+            faults.append(f"{a['name']} 节点或 Runtime 异常")
+    rules = {r["id"]: r for r in data["rules"]["autopilots"]}
+    summary = {}
+    for lane, spec in rule_specs(state).items():
+        rid = state.get(spec["state_key"])
+        if not rid and lane == "test" and "test" not in admins:
+            continue
+        r = rules.get(rid)
+        role = "general" if lane in GENERAL_RULES else lane if lane in ("scan", "test") else "dispatch"
+        if (not r or r.get("workspace_id") != state["workspace"] or r.get("project_id") != state["project"]
+                or (lane in GENERAL_RULES and not general_rule_matches(state, lane, r))
+                or not admins.get(role) or r["assignee_id"] != admins[role] or r["description"] != spec["prompt"]):
+            faults.append(spec["title"] + " 缺失或身份不符")
+            continue
+        status = r.get("last_run_status")
+        last = r.get("last_run_at")
+        summary[lane] = [r["status"], status, last]
+        if r["status"] == "paused":
+            continue
+        limit = {"dev": 15, "ci": 60, "general_quality": 1500, "general_daily": 1500, "general_weekly": 10140}.get(lane, 90)
+        if status in ("failed", "timed_out", "canceled", "cancelled"):
+            faults.append(spec["title"] + " 最近运行异常")
+        elif "filters" in spec:
+            continue
+        elif last and now - stamp(last) > timedelta(minutes=limit):
+            faults.append(spec["title"] + " 长时间未运行")
+        elif not last and r.get("next_run_at") and stamp(r["next_run_at"]) < now:
+            faults.append(spec["title"] + " 未按期启动")
+    return dict(nodes=nodes, rules=summary, faults=sorted(faults))
+
+
+def recent_blocks(control):
+    # Only use structured reasons from the latest Dispatch snapshots. Never
+    # publish raw error messages or arbitrary ticket payloads.
+    reasons = {}
+    for lane in ("", "qa_", "ci_"):
+        raw = control.get(f"mtw_native_{lane}health")
+        if not raw:
+            continue
+        info = json.loads(raw) if isinstance(raw, str) else raw
+        for block in info.get("blocked", []):
+            if isinstance(block, dict) and isinstance(block.get("reason"), str):
+                code = block["reason"].split(":")[0]
+                if re.fullmatch(r"[a-z_]{1,80}", code):
+                    reasons[block.get("id")] = dict(code=code, observed=info.get("utc"), action=_reason_hint(code))
+    return reasons
+
+
+def report(state, data, mode, now, issue=None, offset=0):
+    start, end = period(mode, now)
+    today = now.astimezone(CST).date()
+    counts = Counter(dict.fromkeys(("新增业务单", "新增缺陷", "qabot", "testbot", "已完成业务单",
+                                    "新增QA会话", "已完成QA会话", "有关联PR", "有合并记录"), 0))
+    commits = set()
+    statuses = Counter()
+    risks = {"人工介入": [], "阻塞": [], "已过截止日": [], "48小时无进展": []}
+    records = []
+    features = set()
+    control = data["control"].get("metadata") or {}
+    blocks = recent_blocks(control)
+    qa = control.get("mtw_native_qa_health")
+    if isinstance(qa, str):
+        qa = json.loads(qa)
+    for row in data["issues"]:
+        labels = {label["name"] for label in row.get("labels") or []}
+        if row["id"] == state["control_issue"] or CONTROL_LABEL in labels:
+            continue
+        ident = row["identifier"]
+        meta = row.get("metadata") or {}
+        session = "mtw:type:qa-session" in labels
+        created = stamp(row["created_at"])
+        active = stamp(row.get("last_activity_at") or row["updated_at"])
+        new = start <= created < end
+        touched = start <= active < end
+        status = row["status"]
+        category = row.get("status_category") or status
+        done = category == "done"
+        opened = category not in ("done", "closed", "cancelled", "canceled")
+        reasons = []
+        if opened:
+            if "mtw:need-human" in labels:
+                reasons.append("人工介入")
+            if status == "blocked" or row.get("blocked_count"):
+                reasons.append("阻塞")
+            if row.get("due_date") and row["due_date"][:10] < today.isoformat():
+                reasons.append("已过截止日")
+            if now - active >= timedelta(hours=48):
+                reasons.append("48小时无进展")
+            for reason in reasons:
+                risks[reason].append(ident)
+        if not session:
+            statuses[status] += 1
+            counts["新增业务单"] += new
+            counts["新增缺陷"] += new and "mtw:type:bug" in labels
+            for source in ("qabot", "testbot"):
+                counts[source] += new and "mtw:type:bug" in labels and f"mtw:source:{source}" in labels
+            counts["已完成业务单"] += touched and done
+        else:
+            counts["新增QA会话"] += new
+            counts["已完成QA会话"] += touched and done
+            if touched and done:
+                match = re.search(r"\[QA Session\]\s+\d{4}-\d{2}-\d{2}\s+([a-z0-9][a-z0-9._-]{1,80})", row["title"])
+                if match and " refactor:" not in row["title"]:
+                    features.add(match[1])
+        pr = str(meta.get("mtw_pr") or "")
+        pr = pr if re.fullmatch(r"[1-9]\d*", pr) else ""
+        merged = bool(pr and re.fullmatch(pr + r":[0-9a-f]{40}", str(meta.get("mtw_merged"))))
+        candidate = parse_candidate(meta.get("mtw_candidate"), allow_legacy=True)
+        if not session and touched:
+            if candidate:
+                commits.add(candidate["head"])
+            counts["有关联PR"] += bool(pr)
+            counts["有合并记录"] += merged
+        if (issue and ident == issue) or (not issue and (reasons or (mode != "patrol" and (
+                touched or new or (mode == "overview" and opened))))):
+            records.append(dict(id=ident, title=row["title"][:140], status=status, risks=reasons,
+                                last_activity=active.isoformat(), due=row.get("due_date"), pr=pr, merged=merged,
+                                recent_block=blocks.get(row["id"]) if reasons else None,
+                                candidate=candidate["head"] if candidate else None,
+                                merge_sha=meta["mtw_merged"].split(":")[1] if merged else None))
+    records.sort(key=lambda r: (bool(r["risks"]), r["last_activity"], r["id"]), reverse=True)
+    counts["QA功能数"] = len(features)
+    counts["候选提交"] = len(commits)
+    checks = health(state, data, now)
+    interval = f"{start:%Y-%m-%d} 至 {end:%Y-%m-%d %H:%M}（北京时间，右端不含）"
+    lines = [interval, f"新增业务单 {counts['新增业务单']}，其中缺陷 {counts['新增缺陷']} "
+             f"（QA {counts['qabot']}，Testbot {counts['testbot']}）",
+             f"期内最后活跃的业务单中，候选提交去重 {len(commits)} 个，当前完成 {counts['已完成业务单']}，有关联 PR {counts['有关联PR']}，"
+             f"有合并记录 {counts['有合并记录']}。不代表部署或上线",
+             f"新增 QA 会话 {counts['新增QA会话']}，期内最后活跃且当前完成 {counts['已完成QA会话']}，可辨识功能 {len(features)} 项。会话数不等于覆盖率",
+             f"最近 QA 调度 {qa.get('utc')}，能力缺口 {qa.get('qa_gap_count', '未知')}" if qa else "缺少 QA 调度快照"]
+    if mode == "patrol":
+        lines = []
+    else:
+        lines.append("当前业务单状态 " + ("、".join(f"{k} {v}" for k, v in sorted(statuses.items())) or "无"))
+    lines.append(f"当前巡检 {len(checks['nodes'])} 个节点、{len(checks['rules'])} 条规则，异常 {len(checks['faults'])} 项")
+    lines.extend(checks["faults"][:8])
+    for reason, keys in risks.items():
+        keys.sort()
+        lines.append(" ".join([reason, str(len(keys)), *keys[:8]]))
+    if risks["人工介入"]:
+        lines.append("人工介入请先核对原单交接记录与最近 Run，确认缺口后由负责人处理")
+    return dict(mode=mode, as_of=now.isoformat(), summary=lines, counts=dict(counts), status_now=dict(statuses),
+                health=checks, risks=risks, qa_features=sorted(features), qa_snapshot={k: qa.get(k) for k in ("utc", "qa_gap_count", "qa_gaps", "qa_waits")} if qa else None,
+                matched=len(records), offset=offset, records=records[offset:offset+PAGE])
+
+
+def authorize(state, mode, api):
+    lane = "general_" + mode
+    spec = rule_specs(state).get(lane)
+    if lane not in GENERAL_RULES or not spec:
+        raise ValueError("未安装对应的 Generalbot 规则")
+    source = "webhook" if "filters" in spec else "schedule"
+    rid = state[spec["state_key"]]
+    detail = api("autopilot", "get", rid)
+    rule = detail["autopilot"]
+    if source == "webhook":
+        from native_autopilots import validate_schedule
+        validate_schedule(detail.get("triggers"), spec)
+    runs = api("autopilot", "runs", rid, "--limit", "5")["runs"]
+    if (not general_rule_matches(state, lane, rule) or rule["status"] != "active"
+            or not any(r["autopilot_id"] == rid and r["source"] == source and r["status"] == "running"
+                       and r.get("task_id") and r["task_id"] == os.getenv("MULTICA_TASK_ID") for r in runs)):
+        raise ValueError("未核实 Generalbot 自动化运行身份")
+
+
+def notify(home, state, result, api, now):
+    from feishu_notify import FeishuNotifier, FEISHU_CONFIG_FILENAME, load_config
+    lane = "general_" + result["mode"]
+    if not state.get("general_notify"):
+        raise ValueError("未开启该推送")
+    authorize(state, result["mode"], api)
+    if result["mode"] == "patrol":
+        diag = result.get("diagnostics", {})
+        stages = sorted((e["id"], e["stage"]) for e in diag.get("interventions", {}).values())
+        ended = sorted(e["id"] for e in diag.get("transitions", []) if e["stage"] in ("done", "closed"))
+        events = [result["risks"], result["health"]["faults"], diag.get("alerts"), stages, ended]
+        if not any(result["risks"].values()) and not any(events[1:]):
+            return "quiet"
+        key = hashlib.sha256(json.dumps(events, sort_keys=True).encode()).hexdigest()
+        ttl = 86400
+    elif result["mode"] in ("commits", "release"):
+        if not result.get("event_key"):
+            return "quiet"
+        key = result["event_key"]
+        ttl = 86400
+    else:
+        key = period(result["mode"], now)[0].date().isoformat()
+        ttl = 8 * 86400
+    with installation_lock(home / "general-notify"):
+        config = load_config(home / FEISHU_CONFIG_FILENAME)
+        if not config:
+            return "unconfigured"
+        config.update(default_mentions=[], dedupe_seconds=ttl)
+        sender = FeishuNotifier(config, state_path=home / "general-notify-state.json", cli_fn=api)
+        return sender.notify(event_type=lane, repository=state["repository"], branch=state["branch"],
+                             reason="项目汇总", action_hint="请在 Multica 核对原单和运行记录",
+                             details=result["summary"], dedupe_key=f"{scope_digest(state)}:{lane}:{key}")["status"]
+
+
+def quality_section(state, data, result, now, offset):
+    findings = quality.patterns(data["issues"])
+    pairs, files = findings["similar"], findings["common_files"]
+    result["patterns"] = dict(similar=pairs[offset:offset+PAGE], common_files=files[offset:offset+PAGE],
+                              pair_count=len(pairs), file_count=len(files))
+    result["summary"].append(f"历史缺陷相似 {len(pairs)} 对，涉及多单的文件 {len(files)} 个，需核实根因")
+    try:
+        audit = quality.coverage(state, data["issues"], quality.read_quality(state), now)
+    except delivery.READ_ERRORS:
+        result["summary"].append("功能目录或本地分支不可核实，覆盖率未知")
+        return
+    totals = Counter(audit["totals"])
+    audit["gap_count"] = len(audit["gaps"])
+    audit["gaps"] = audit["gaps"][offset:offset+PAGE]
+    result["quality"] = audit
+    if audit["catalog_behind"]:
+        result["summary"].append("清单基线后仍有变更，覆盖统计仅针对已登记功能")
+    auto = str(totals["automated"]) if audit["manifest"] else "未知"
+    result["summary"].append(f"本地快照 {audit['tip'][:10]}，有版本证据的 QA 路径 "
+                             f"{totals['covered_paths']}/{totals['paths']}，全路径功能 {totals['full_qa']}/"
+                             f"{totals['features']}，自动化覆盖功能 {auto}，另有 {totals['feature_only']} 个功能存在未分路径的旧记录")
+
+
+def delivery_section(home, state, data, result, history, now, issue, offset):
+    info = delivery.release(state, data["issues"], home, now, issue)
+    items = info["issues"]
+    counts = Counter(r["target"] for r in items if r["merged"])
+    info["target_counts"] = dict(counts)
+    failed = [r["id"] for r in items if r.get("github", {}).get("checks") == "failed"]
+    if failed:
+        result["summary"].append("PR 检查失败 " + " ".join(failed))
+    info["issues"] = [r for r in items if not issue or r["id"] == issue][offset:offset+PAGE]
+    info["total"] = len(items)
+    result["delivery"] = info
+    versions = {k: v["commit"] for k, v in info["environments"].items()}
+    deploys = {k: [v["id"], v["status"]] for k, v in info["workflows"].items() if k.endswith(":deploy")}
+    previous = history.get("release", {})
+    info["updated_versions"] = [k for k, v in versions.items() if previous.get("versions", {}).get(k) != v]
+    if versions or deploys:
+        current = dict(versions={**previous.get("versions", {}), **versions},
+                       workflows={**previous.get("workflows", {}), **deploys})
+        if current != previous:
+            result["event_key"] = hashlib.sha256(json.dumps(current, sort_keys=True).encode()).hexdigest()
+        history["release"] = current
+    lines = result["summary"]
+    lines.extend(f"{env} 版本 {sha[:12]}" for env, sha in versions.items())
+    lines.extend(f"{key} Run {rid} · {status}" for key, (rid, status) in deploys.items())
+    lines.append(f"目标分支合并记录 {sum(counts.values())}，待复验 {counts['awaiting_retest']}，"
+                 f"复验失败 {counts['retest_fail']}，部署未核实 {counts['unknown']}")
+    for env in info["updated_versions"]:
+        affected = [r["id"] for r in items if r["environments"][env] in ("awaiting_retest", "retest_fail")]
+        if affected:
+            lines.append(f"{env} 待复核 " + " ".join(affected[:8]))
+    if deploys:
+        lines.append("部署流程结果与环境实测版本分别核对")
+    lines.extend(info["warnings"])
+
+
+def commit_section(state, data, result, history, now, offset):
+    cursor = history.get("commit_tip")
+    try:
+        feed = delivery.changes(state, data["issues"], cursor, now - timedelta(days=1))
+    except delivery.READ_ERRORS:
+        result["summary"].append("无法核对远程提交，保留上次游标")
+        return
+    changes = feed["external_candidates"]
+    related = sorted({r["id"] for c in changes for r in c["related"]})
+    feed["total"] = len(changes)
+    feed["external_candidates"] = changes[offset:offset+PAGE]
+    result["changes"] = feed
+    if changes:
+        result["event_key"] = feed["tip"]
+        history["recent_changes"] = dict(observed=now.isoformat(), tip=feed["tip"],
+                                         changes=changes[:20], total=len(changes))
+    elif history.get("recent_changes"):
+        result["previous_changes"] = history["recent_changes"]
+    if not feed["incomplete"]:
+        history["commit_tip"] = feed["tip"]
+    else:
+        result["summary"].append("提交窗口不完整，未推进游标，请核查分支历史")
+    result["summary"].append(f"疑似外部提交 {len(changes)} 个，关联工单 {len(related)} 个 " + " ".join(related[:10]))
+    for change in changes[:5]:
+        if change["related"]:
+            result["summary"].append(change["sha"][:10] + " " + change["related"][0]["action"])
+
+
+def run(home, state, api, mode, now, issue=None, offset=0, *, record=False, push=False):
+    data = snapshot(state, api)
+    history = followup.read_history(home, state)
+    result = report(state, data, mode, now, issue, offset)
+    if mode in ("quality", "commits", "release"):
+        result["summary"] = []
+    if mode in ("overview", "patrol", "daily", "weekly"):
+        data["runs"], data["unchecked"] = followup.collect_runs(state, data, history, api, now, issue)
+        diag = followup.diagnose(state, data, history, now)
+        history["interventions"] = diag["interventions"]
+        result["diagnostics"] = diag
+        result["summary"].append(f"流程异常线索 {len(diag['alerts'])} 项，未核查运行记录 {diag['unchecked']} 项")
+        for alert in diag["alerts"][:4]:
+            result["summary"].append(f"{alert['target']} · {alert['action']}")
+        stages = {"waiting_human": "待人工", "awaiting_run": "待重启", "resumed": "已恢复执行",
+                  "run_completed": "Run 完成待结单", "run_failed": "恢复后异常", "done": "已完成", "closed": "已关闭"}
+        ongoing = Counter(r["stage"] for r in diag["interventions"].values())
+        if ongoing:
+            result["summary"].append("人工交接 " + "、".join(f"{stages[k]} {v}" for k, v in sorted(ongoing.items())))
+        for event in diag["transitions"][:6]:
+            result["summary"].append(f"{event['id']} · {stages[event['stage']]}")
+    if mode in ("efficiency", "daily", "weekly"):
+        start, end = period(mode, now)
+        stats = general_metrics.metrics(home, state, data, api, start, end, now)
+        result["efficiency"] = stats
+        lines = result["summary"]
+        if mode == "efficiency":
+            lines = result["summary"] = [f"最近 7 天 {start:%Y-%m-%d %H:%M} 至 {end:%Y-%m-%d %H:%M}"]
+        for row in stats["workers"]:
+            if row.get("unavailable"):
+                lines.append(f"{row['name']} 数据不可用")
+                continue
+            mark = "（样本不完整）" if row["partial"] else ""
+            lines.append(f"{row['name']} 并发利用率 {row['utilization_pct']}%{mark}，"
+                         f"当前上限 {row['slots']}/{row['maximum']}，运行 {row['running_now']}，排队 {row['queued_now']}")
+        for row in stats["models"][:12]:
+            lines.append(f"{row['role']} · {row['model']} 终态 {row['runs']}，失败 {row['failures']}，额度中断 {row['quota_interruptions']}")
+        lines.extend(f"{s['node']} · {s['advice']}" for s in stats["suggestions"][:5])
+        lines.extend(f"{s['role']} · {s['advice']}" for s in stats["comparisons"])
+    if mode in ("quality", "daily", "weekly"):
+        quality_section(state, data, result, now, offset)
+    if mode in ("release", "daily", "weekly") or (issue and mode == "overview"):
+        delivery_section(home, state, data, result, history, now, issue, offset)
+    if mode == "commits":
+        commit_section(state, data, result, history, now, offset)
+    if mode in ("daily", "weekly") and history.get("recent_changes"):
+        prior = history["recent_changes"]
+        start, end = period(mode, now)
+        if start <= quality.time_of(prior["observed"]) < end:
+            result["previous_changes"] = prior
+            result["summary"].append(f"最近一次提交监听发现 {prior['total']} 个外部候选，详见提交记录")
+    if push:
+        result["notification"] = notify(home, state, result, api, now)
+    if record and result.get("notification") in (None, "quiet", "sent", "skipped_dedupe"):
+        authorize(state, mode, api)
+        followup.store_history(home, state, history)
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--state-dir", required=True, type=Path)
+    parser.add_argument("--mode", choices=("overview", "patrol", "daily", "weekly", "quality", "commits", "release", "efficiency"), default="overview")
+    parser.add_argument("--scope")
+    parser.add_argument("--issue")
+    parser.add_argument("--offset", type=int, default=0)
+    parser.add_argument("--notify", action="store_true")
+    parser.add_argument("--record", action="store_true", help="仅当前托管 Run 可更新本地跟踪记录")
+    args = parser.parse_args()
+    state = load(args.state_dir / "native.json")
+    if (args.scope and args.scope != scope_digest(state)) or args.offset < 0:
+        parser.error("套件范围或分页无效")
+    if args.issue and not re.fullmatch(r"[A-Z][A-Z0-9]*-\d+", args.issue):
+        parser.error("工单编号无效")
+    check_scope(state)
+    now = datetime.now(CST)
+    if (args.record or args.notify) and (args.issue or args.offset):
+        parser.error("自动化只接受完整报告")
+    if args.record or args.notify:
+        authorize(state, args.mode, cli)
+    result = run(args.state_dir, state, cli, args.mode, now, args.issue, args.offset,
+                 record=args.record, push=args.notify)
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+
+
+if __name__ == "__main__":
+    main()

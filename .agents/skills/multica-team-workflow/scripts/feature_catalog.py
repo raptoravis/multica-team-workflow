@@ -6,6 +6,7 @@ import re
 import subprocess
 
 from native_contract import CATALOG_FORMAT, scope_digest
+from qa_paths import validate_paths
 from setup_workflow import git, repository_id
 
 
@@ -160,6 +161,7 @@ def validate_features(repo, rev, path, data):
                     or item["id"].strip() in ids):
                 raise ValueError("Invalid or duplicate Scanbot feature")
             ids.add(item["id"].strip())
+            validate_paths(item)
             if "regression" in item:
                 case = item["regression"]
                 fields = ("id", "precondition", "expected", "evidence")

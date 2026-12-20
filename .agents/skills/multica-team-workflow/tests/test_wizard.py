@@ -191,7 +191,7 @@ class Discovery(unittest.TestCase):
         scope = dict(workspace="ws", project="p", repository="github.com/org/repo",
                      repo_dir="repo", owner="me")
         rule = dict(id="existing", title="Native dispatch p", project_id="p",
-                    assignee_id="dispatch", execution_mode="run_only", status="paused")
+                    assignee_id="dispatch", execution_mode="run_only", status="paused", created_by_type="member", created_by_id="me")
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp).resolve()
             w.write_json(home / "native.json", dict(scope, autopilot_id="existing",
@@ -211,7 +211,7 @@ class Discovery(unittest.TestCase):
         scope = dict(workspace="ws", project="p", repository="github.com/org/repo",
                      repo_dir="repo", owner="me")
         rule = dict(id="existing", title="Native dispatch p", project_id="p",
-                    assignee_id="dispatch", execution_mode="run_only")
+                    assignee_id="dispatch", execution_mode="run_only", created_by_type="member", created_by_id="me")
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp).resolve()
             w.write_json(home / "resources.json", dict(scope, created=[
@@ -738,7 +738,10 @@ class Installation(unittest.TestCase):
         if a == ("user", "profile", "get"):
             return dict(id="me", github_login="alex")
         if a == ("workspace", "member", "list"):
-            return [dict(user_id="me", name="Alex"), dict(user_id="lead", name="Leader")]
+            return [dict(user_id="me", name="Alex", role=getattr(self, "workspace_role", "admin")),
+                    dict(user_id="lead", name="Leader", role=getattr(self, "leader_role", "admin"))]
+        if a[:2] == ("issue", "list"):
+            return {"issues": getattr(self, "project_controls", []), "has_more": False}
         if a == ("runtime", "list"):
             return [
                 dict(
@@ -986,14 +989,8 @@ class Installation(unittest.TestCase):
 
     def test_matching_rules_and_agent_do_not_prove_admin_identity(self):
         args = self.project_dispatch()
-        original = self.remote
-        def no_lead(*a, **kwargs):
-            rows = original(*a, **kwargs)
-            if a == ("project", "list"):
-                rows[0].pop("lead_id")
-            return rows
-        with patch.object(w, "cli", side_effect=no_lead):
-            run_wizard(args + ["--apply"])
+        self.leader_role = "member"
+        run_wizard(args + ["--apply"])
         self.assertTrue(all(a["permission_mode"] == "private" for a in self.agents))
         self.assertNotIn("automatic_dispatcher", api.load(self.repo / ".multica/local-node-alex.json"))
 
@@ -1028,7 +1025,39 @@ class Installation(unittest.TestCase):
         self.assertFalse((self.repo / ".multica").exists())
         self.assertEqual(self.writes, [])
 
+    def test_member_cannot_promote_via_team_or_admin_even_with_partial_pool(self):
+        self.workspace_role = "member"
+        common = ["--repo-dir", str(self.repo), "--non-interactive", "--workspace", "ws", "--project", "p",
+                  "--roles", "dev=codex", "--postfix=-new", "--apply"]
+        for flags in (["--team"], ["--mode", "admin"]):
+            with self.assertRaises(SystemExit):
+                run_wizard(common + flags)
+        self.assertFalse(self.writes)
+        self.assertFalse((self.repo / ".multica").exists())
+
+    def test_demoted_after_preview_stops_before_any_apply(self):
+        args = ["--repo-dir", str(self.repo), "--non-interactive", "--workspace", "ws", "--project", "p",
+                "--mode", "admin", "--roles", "dev=codex", "--postfix=-new", "--apply"]
+        def preview(*args):
+            self.workspace_role = "member"
+            return {r: [] for r in w.ROLES}
+        with patch.object(w, "preview_team", side_effect=preview), patch.object(w, "pause_native") as pause:
+            with self.assertRaises(SystemExit):
+                run_wizard(args)
+            pause.assert_not_called()
+        self.assertFalse(self.writes)
+        self.assertFalse((self.repo / ".multica").exists())
+
+    def test_existing_control_without_dev_schedule_blocks_second_admin(self):
+        self.project_controls = [dict(id="control", project_id="p", metadata={"mtw_dispatcher_id":"original"})]
+        with self.assertRaises(SystemExit):
+            run_wizard(["--repo-dir", str(self.repo), "--non-interactive", "--workspace", "ws", "--project", "p",
+                        "--mode", "admin", "--roles", "dev=codex", "--postfix=-new", "--apply"])
+        self.assertFalse(self.writes)
+        self.assertFalse((self.repo / ".multica").exists())
+
     def test_later_admin_installs_member_without_modifying_team_resources(self):
+        self.workspace_role = "member"
         self.autopilots = [dict(id="original", title="Native dispatch p", project_id="p", status="paused")]
         common = ["--repo-dir", str(self.repo), "--non-interactive", "--workspace", "ws", "--project", "p",
                   "--roles", "dev=codex", "--postfix=-new"]
@@ -1792,11 +1821,12 @@ class Installation(unittest.TestCase):
                 self.agents[-1]["id"] = f"id-{len(self.agents)}"
                 return {"id": self.agents[-1]["id"]}
             if a[:3] == ("project", "workflow", "get"):
-                return {"uses_default": False, "workflow": {"name": "mtw:QA-Dev-Verify p"}}
+                return {"uses_default": False, "workflow": {"id": "w", "name": "mtw:QA-Dev-Verify p"}}
             if a[:2] == ("workflow", "list"):
                 return [{"id": "w", "name": "mtw:QA-Dev-Verify p"}]
             if a[:2] == ("workflow", "get"):
                 return {
+                    "id": "w", "owner_id": "me",
                     "steps": [
                         {"status_key": k, "handler": {"type": "none"}}
                         for k in ("todo", "in_progress", "in_review", "done")
@@ -1919,11 +1949,11 @@ class Installation(unittest.TestCase):
 
         def extended(*a, **kw):
             if a[:3] == ("project", "workflow", "get"):
-                return {"uses_default": False, "workflow": {"name": "mtw:QA-Dev-Verify p"}}
+                return {"uses_default": False, "workflow": {"id": "w", "name": "mtw:QA-Dev-Verify p"}}
             if a[:2] == ("workflow", "list"):
                 return [{"id": "w", "name": "mtw:QA-Dev-Verify p"}]
             if a[:2] == ("workflow", "get"):
-                return {"steps": [{"status_key": k, "handler": {"type": "none"}} for k in ("todo", "in_progress", "in_review", "done")]}
+                return {"id": "w", "owner_id": "me", "steps": [{"status_key": k, "handler": {"type": "none"}} for k in ("todo", "in_progress", "in_review", "done")]}
             if a[:2] == ("label", "list"):
                 return [{"name": x, "id": x, "resource_type": "issue"} for x in provision.LABELS]
             if a[:2] == ("autopilot", "list"):

@@ -173,6 +173,21 @@ class InstructionContracts(unittest.TestCase):
                     "s", "p", {contract.TEST_BUG_SOURCE_LABEL}
                 ), not extra and kind in contract.SOURCE_TYPES[source])
 
+    def test_qa_dev_login_and_blocker_report(self):
+        scope = dict(repository="github.com/raptoravis/dokiworlds", branch="dev")
+        result = instructions.doki_qa_instructions(scope, "D:/repo", "D:/runtime")
+        self.assertIn("doki_qa.mjs", result)
+        self.assertIn('openQA("D:/repo", runId, sha', result)
+        self.assertIn("confirmFree()", result)
+        self.assertIn("固定 QA 专用账号", result)
+        self.assertIn("Escape from Manhattan", result)
+        self.assertIn("freeCall", result)
+        for change in (dict(branch="main"), dict(repository="github.com/other/dokiworlds")):
+            self.assertEqual(instructions.doki_qa_instructions(scope | change, ".", "."), "")
+        qa = instructions.worker_template("multica-qabot-runner", "qa")
+        for text in ("【QA 阻塞】", "未测项", "可复验条件", "issue comment pin", "pinned_comments"):
+            self.assertIn(text, qa)
+
     def test_each_budget_reserves_time_and_calls_for_handoff(self):
         for mode, budget in contract.QA_BUDGETS.items():
             self.assertTrue(0 < budget.stop_minutes < budget.minutes, mode)

@@ -575,11 +575,13 @@ class FeishuCliHealthAndCleanupTests(unittest.TestCase):
             }), encoding="utf-8")
 
             ws_members = [
-                {"user_id": "uid-lead", "name": "张三", "email": "zhangsan@example.com"},
+                {"user_id": "uid-lead", "name": "张三", "email": "zhangsan@example.com", "role": "admin"},
                 {"user_id": "uid-dev", "name": "李四", "email": "lisi@example.com"},
             ]
 
             def fake_cli(*args, **kwargs):
+                if args[:3] == ("user", "profile", "get"):
+                    return {"id": ws_members[0]["user_id"]}
                 if args[:3] == ("workspace", "member", "list"):
                     return ws_members
                 if args[:2] == ("agent", "get"):
@@ -681,6 +683,8 @@ class FeishuCliHealthAndCleanupTests(unittest.TestCase):
             ctrl_meta = {"mtw_native_scope": sc, "mtw_dispatcher_id": "ag-disp"}
 
             def fake_cli(*args, **kwargs):
+                if args[:3] == ("workspace", "member", "list"):
+                    return [{"user_id":"uid-admin", "role":"admin"}]
                 if args[:3] == ("user", "profile", "get"):
                     return {"id": "uid-admin"}
                 if args[:2] == ("agent", "get"):
@@ -761,9 +765,11 @@ class FeishuCliHealthAndCleanupTests(unittest.TestCase):
             self.assertIn("mtw:Issue-u", g0["summary_line"])
             self.assertIn("--setup-guide", g0["summary_line"])
 
-            ws_members = [{"user_id": "uid-li", "name": "李勇刚", "email": "personal@gmail.com"}]
+            ws_members = [{"user_id": "uid-li", "name": "李勇刚", "email": "personal@gmail.com", "role": "admin"}]
 
             def fake_cli(*args, **kwargs):
+                if args[:3] == ("user", "profile", "get"):
+                    return {"id": ws_members[0]["user_id"]}
                 if args[:3] == ("workspace", "member", "list"):
                     return ws_members
                 if args[:2] == ("agent", "get"):

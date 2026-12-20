@@ -18,9 +18,10 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - run: python -m pip install -r .agents/skills/multica-team-workflow/requirements-workflow-access.txt
       - run: python audit/check.py audit/evidence/01-coding.zip
       - run: python audit/runtime/check.py audit/evidence/05-runtime-five.zip
-      - run: python audit/current/test_install_safety.py
+      - run: python -m unittest discover -s audit/current
       - run: python audit/current/check.py
       - run: |
           git config --global user.name "Workflow tests"

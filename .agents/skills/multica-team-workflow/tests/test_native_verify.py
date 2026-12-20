@@ -617,6 +617,7 @@ class NativeVerifyTests(unittest.TestCase):
                 self.assertEqual(result["reasons"], [expected])
                 meta = io.issues[ISSUE_ID]["metadata"]
                 self.assertEqual(meta["mtw_result"], f"{ticket}:human")
+                self.assertEqual(meta["mtw_human_action"], f"{ticket}:git_identity")
                 self.assertNotIn("mtw_delivery", meta)
                 self.assertNotIn("@", meta["mtw_native_preflight"])
                 self.assertFalse(io.git_state["committed"] or io.git_state["pushed"])

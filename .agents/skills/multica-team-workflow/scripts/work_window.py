@@ -9,7 +9,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from multica_api import check_scope, cli
 from native import native_agents, native_state
-from native_autopilots import execution_history, plan_rules, validate_schedule
+from native_autopilots import plan_rules, validate_schedule
 from native_contract import (
     WORK_WINDOW_DEFAULT_TIMEZONE,
     WORK_WINDOW_HOLD_VALUE,
@@ -17,16 +17,13 @@ from native_contract import (
     WORK_WINDOW_MARKER,
     encode_work_window,
     format_utc,
-    matches_control,
     parse_duration_seconds,
     parse_pause_at,
     parse_work_window,
-    scope_digest,
     work_window_summary,
 )
-from native_health import health_summary, quota_activation, release_hold
+from native_health import control_snapshot, health_summary, quota_activation, read_histories, release_hold
 from resources import save
-from setup_workflow import matches_scope
 
 
 PY_DISPATCH_MARKER = "MTW_NATIVE_PY_DISPATCH 1"
@@ -58,6 +55,7 @@ def configure(
     pause_now=False,
     clear=False,
     resume=False,
+    resume_all=False,
     timezone_name=WORK_WINDOW_DEFAULT_TIMEZONE,
     apply=False,
     now=None,
@@ -74,6 +72,7 @@ def configure(
     ]
     if len(actions) > 1:
         raise ValueError("Specify at most one of --run-for, --pause-at, --pause-now, or --clear")
+    resume = resume or resume_all
     if resume and pause_now:
         raise ValueError("--resume cannot be combined with --pause-now")
     tz_name = _validate_timezone(timezone_name)
@@ -99,6 +98,9 @@ def configure(
     user = cli("user", "profile", "get")
     if user["id"] != state.get("owner"):
         raise ValueError("Use the original administrator's native cache and account")
+    if apply:
+        from workflow_admin import require_admin
+        require_admin(cli("workspace", "member", "list"), user["id"])
     nodes = native_agents(state)
     if not nodes or not state.get("control_issue"):
         raise ValueError("Select the original administrator's native installation cache")
@@ -107,47 +109,9 @@ def configure(
     test_node = next((n for n in nodes if n.get("role") == "Testbot"), None)
 
     def identity():
-        agent = cli("agent", "get", node["agent_id"])
-        if (
-            agent.get("id") != node["agent_id"]
-            or agent.get("name") != node["agent_name"]
-            or agent.get("owner_id") != user["id"]
-            or agent.get("runtime_id") != state["bindings"][node["agent_name"]]
-            or not matches_scope(state, agent, "dispatch")
-        ):
-            raise ValueError("Native Dispatch identity changed")
-        if scan:
-            current = cli("agent", "get", scan["agent_id"])
-            if (
-                current.get("id") != scan["agent_id"]
-                or current.get("name") != scan["agent_name"]
-                or current.get("owner_id") != user["id"]
-                or current.get("runtime_id") != state["bindings"][scan["agent_name"]]
-                or not matches_scope(state, current, "scan")
-            ):
-                raise ValueError("Native Scanbot identity changed")
-        if test_node:
-            current = cli("agent", "get", test_node["agent_id"])
-            if (
-                current.get("id") != test_node["agent_id"]
-                or current.get("name") != test_node["agent_name"]
-                or current.get("owner_id") != user["id"]
-                or current.get("runtime_id") != state["bindings"][test_node["agent_name"]]
-                or not matches_scope(state, current, "test")
-            ):
-                raise ValueError("Native Testbot identity changed")
-        item = cli("issue", "get", state["control_issue"])
-        metadata = item.get("metadata") or {}
-        if (
-            not matches_control(item, state["control_issue"], state["project"], scope_digest(state))
-            or metadata.get("mtw_native_scope") != scope_digest(state)
-            or metadata.get("mtw_dispatcher_id") != node["agent_id"]
-        ):
-            raise ValueError("Native control identity changed")
-        return metadata
+        return control_snapshot(state, user["id"], node, scan, test_node, cli)[0]
 
-    metadata = identity()
-    dispatch = cli("agent", "get", node["agent_id"])
+    metadata, dispatch = control_snapshot(state, user["id"], node, scan, test_node, cli)
     support = _runtime_support(dispatch.get("instructions"))
     if action in ("run_for", "pause_at") and support == "unsupported":
         raise ValueError("Installed Dispatch does not support scheduled work windows; upgrade this native installation first")
@@ -159,12 +123,7 @@ def configure(
         del plans["scan"]
     if "test" in plans and not test_node and not plans["test"]["id"]:
         del plans["test"]
-    histories = {}
-    for lane, plan in plans.items():
-        if not plan["data"]:
-            raise ValueError(f"Missing native automation: {lane}")
-        histories[lane] = execution_history(cli, plan["id"])
-
+    histories = read_histories(plans, cli)
     summary = health_summary(state, plans, histories, metadata, now=now_utc)
     quota = (
         state.get("activation", {}).get("status") == "quota_blocked"
@@ -188,6 +147,10 @@ def configure(
             paused_here.append(pid)
     resume_candidates = sorted(set(paused_here))
     plan_id_set = {plan["id"] for plan in plans.values()}
+    extra_ids = set(prior_window_ids)
+    if resume_all:
+        extra_ids.update(p["id"] for p in plans.values() if p["data"]["autopilot"]["status"] == "paused")
+        resume_candidates = sorted(set(resume_candidates) | extra_ids)
     if resume:
         if quota:
             raise ValueError("Installation is quota_blocked; confirm provider quota and resume via wizard --reuse --resume-native")
@@ -331,7 +294,7 @@ def configure(
                 plans,
                 identity,
                 True,
-                extra_resume_ids=prior_window_ids,
+                extra_resume_ids=extra_ids,
                 now=now_utc,
             )
             result["resumed_here"] = resumed
@@ -366,7 +329,7 @@ def configure(
                 plans,
                 identity,
                 True,
-                extra_resume_ids=prior_window_ids,
+                extra_resume_ids=extra_ids,
                 now=now_utc,
             )
             result["resumed_here"] = resumed
@@ -378,7 +341,7 @@ def configure(
         return result
 
     # action == "resume"
-    state, metadata, resumed = release_hold(home, state, plans, identity, True, now=now_utc)
+    state, metadata, resumed = release_hold(home, state, plans, identity, True, extra_resume_ids=extra_ids, now=now_utc)
     refreshed = health_summary(state, plans, histories, metadata, now=now_utc)
     result["resumed_here"] = resumed
     result["work_window"] = refreshed["work_window"]
@@ -397,6 +360,7 @@ def main(argv=None):
     parser.add_argument("--pause-now", action="store_true", help="Pause all managed automations immediately without killing in-flight runs")
     parser.add_argument("--clear", action="store_true", help="Clear any scheduled work window from CONTROL and local cache")
     parser.add_argument("--resume", action="store_true", help="Clear non-quota hold and resume rules paused by hold/work-window")
+    parser.add_argument("--resume-all", action="store_true", help="Explicitly resume all managed rules including manual pauses and newly installed Testbot")
     parser.add_argument("--apply", action="store_true", help="Apply changes (default is read-only preview)")
     args = parser.parse_args(argv)
     try:
@@ -409,6 +373,7 @@ def main(argv=None):
                 pause_now=args.pause_now,
                 clear=args.clear,
                 resume=args.resume,
+                resume_all=args.resume_all,
                 timezone_name=args.timezone,
                 apply=args.apply,
             )

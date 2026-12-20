@@ -117,12 +117,11 @@ class Isolation(unittest.TestCase):
         qa, = setup.install(self.args, preview=True)["agents"]
         instructions = qa["preview_instructions"]
         before_create, after_create = instructions.split("`issue create`", 1)
-        query = next(line for line in before_create.splitlines() if line.startswith("multica issue list "))
-        self.assertIn("--workspace-id ws --project id ", query)
-        self.assertIn("--offset N", query)
-        self.assertIn("status_category,title,description", query)
-        self.assertNotRegex(query, r"--(status|assignee|metadata|label)\b")
-        for rule in ("has_more=true", "in_progress", "in_review", "blocked", "自定义非终态",
+        self.assertIn('finding_intake.py" --workspace ws --project id scan', before_create)
+        self.assertIn('finding_intake.py" --workspace ws --project id create --scope ', after_create)
+        self.assertIn("mtw_native_claim.control_issue", before_create)
+        self.assertIn("--control CLAIM_CONTROL --agent 本人UUID --snapshot SNAPSHOT", after_create)
+        for rule in ("跨来源、跨类型查重", "in_progress", "in_review", "blocked", "自定义非终态",
                      "issue get", "不新建 Issue", "无新证据不留言", "查重不完整"):
             self.assertIn(rule, before_create)
         self.assertIn("禁止使用 `--allow-duplicate`", after_create)
@@ -354,6 +353,10 @@ class Policy(unittest.TestCase):
         ]
 
         def remote(*args):
+            if args == ("user", "profile", "get"):
+                return {"id": "admin"}
+            if args == ("workspace", "member", "list"):
+                return [dict(user_id="admin", role="admin")]
             if args[:3] == ("project", "workflow", "get"):
                 return {"uses_default": True}
             if args[:2] == ("workflow", "list"):
@@ -362,7 +365,7 @@ class Policy(unittest.TestCase):
                 self.assertTrue({"status_key": "in_review"} in api.load(args[-1]))
                 return {"id": "w"}
             if args[:2] == ("workflow", "get"):
-                return {"steps": steps}
+                return {"id":"w", "owner_id":"admin", "steps": steps}
             if args[:2] == ("autopilot", "list"):
                 return {"autopilots": []}
             if args[:2] == ("autopilot", "create"):
@@ -387,7 +390,7 @@ class Policy(unittest.TestCase):
             raise AssertionError(args)
 
         with patch.object(provision, "cli", side_effect=remote) as call:
-            provision.workflow("project", True)
+            provision.workflow("project", True, caller="admin")
             self.assertEqual(call.call_args.args[:3], ("project", "workflow", "set"))
 
     def test_custom_workflow_preserved(self):

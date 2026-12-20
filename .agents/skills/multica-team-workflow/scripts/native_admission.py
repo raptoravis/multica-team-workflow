@@ -1,5 +1,6 @@
 """Read-only checks shared by Verify and the dispatcher's independent admission gate."""
 
+import json
 import re
 import subprocess
 from urllib.parse import quote
@@ -10,6 +11,27 @@ from native_contract import (
     latest_branch_runs,
     scope_digest,
 )
+
+
+def negative_checks(args, result):
+    """Some gh versions emit a valid checks table and exit 1/8 for failed/pending.
+
+    A nonzero exit is never evidence of success, even if stdout looks green.
+    """
+    if args[:2] != ("pr", "checks") or result.returncode not in (1, 8) or "--json" not in args:
+        return None
+    try:
+        rows = json.loads(result.stdout)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(rows, list) or not all(isinstance(r, dict) and isinstance(r.get("state"), str)
+                                            and isinstance(r.get("name"), str) and r["name"] for r in rows):
+        return None
+    states = {r["state"] for r in rows}
+    if states & {"FAILURE", "ERROR", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE",
+                 "PENDING", "QUEUED", "IN_PROGRESS", "WAITING", "REQUESTED"}:
+        return rows
+    return None
 
 
 def source_type_blocker(source, kind):

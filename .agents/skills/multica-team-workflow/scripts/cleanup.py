@@ -12,6 +12,7 @@ from multica_api import check_scope, cli, load, profile
 from native_contract import MERGE_SLOT_KEY, canonical_text
 from provision import ensure_released
 from resources import SCOPE, save
+from workflow_admin import project_issues, project_rules, require_creator, require_operator, verify_workflow
 from setup_workflow import INACTIVE, ROOT, common, git, matches_scope, repository_id
 
 
@@ -30,7 +31,7 @@ TEST_LOGS = {
 def safe_home(home, repo):
     home = Path(home).absolute()
     if (home / "admin-switch.json").exists():
-        raise ValueError("管理员切换未完成，禁止清理套件")
+        raise ValueError("发现旧管理员移交记录，禁止清理套件")
     structured = home.name == ".multica" or bool(re.fullmatch(r"\.multica--[A-Za-z0-9_-]+",home.name)) or (home.parent.name == "cache" and home.parent.parent.name == ".multica")
     if (not structured or home.resolve() != home or home.is_symlink()
             or home == repo or repo.is_relative_to(home) or ROOT.is_relative_to(home)
@@ -38,7 +39,7 @@ def safe_home(home, repo):
         raise ValueError("Unsafe cleanup cache path")
     allowed = {".gitignore", "resources.json", "cleanup-state.json", "bindings.json", "checks.json",
                "team.json", "native.json", "set.json", "dispatcher-service.json", "dispatcher.log", "install-dispatcher.ps1", "skills",
-               "feishu-notify.json", "feishu-notify-state.json", "releases", "verify-cache", "trial-results"}
+               "feishu-notify.json", "feishu-notify-state.json", "general-notify-state.json", "general-history.json", "general-operations.json", "releases", "verify-cache", "trial-results"}
     for entry in home.iterdir():
         if entry.name not in allowed and not re.fullmatch(
             r"local-node-[A-Za-z0-9_-]+\.json(?:\.new)?|dispatch-[A-Za-z0-9_-]+\.(?:json|lock)(?:-journal)?|.+\.tmp", entry.name
@@ -71,9 +72,11 @@ def inventory(home):
     if not base or not base.get("repo_dir"):
         raise ValueError("No installation with an explicit repository path was found")
     config = dict(base)
-    if not config.get("owner") and ledger:
-        config["owner"] = ledger.get("owner")
+    if not config.get("owner"):
+        raise ValueError("缺少原安装管理员身份，禁止清理")
     for data in [*manifests, *([ledger] if ledger else []), *([team] if team else [])]:
+        if data.get("owner", config["owner"]) != config["owner"]:
+            raise ValueError("管理员归属记录冲突，禁止清理")
         for field in ("workspace", "project", "repository", "repo_dir"):
             if data.get(field) != config.get(field):
                 raise ValueError("Cache contains multiple installations; do not delete it")
@@ -232,6 +235,11 @@ def build_plan(home, config, nodes, ledger):
         raise ValueError("Target origin no longer matches this installation")
     remote = cli("agent", "list", "--include-archived")
     validate_nodes(config, nodes, remote)
+    if config.get("remote_uninstalled"):
+        if any(not a.get("archived_at") and a["id"] in {n["agent_id"] for n in nodes} for a in remote):
+            raise ValueError("远端仍有活动节点，禁止清理本机缓存")
+        paths, branches = local_paths(config, nodes)
+        return dict(service=service_control(home), resources=[], worktrees=paths, branches=branches, agents=[])
     if (home/"native.json").exists():
         controller=load(home/"native.json")
         served={n["agent_id"] for n in nodes}
@@ -269,6 +277,7 @@ def build_plan(home, config, nodes, ledger):
             current = autos.get(id_)
             if current:
                 current = cli("autopilot", "get", id_)["autopilot"]
+                require_creator(current, config["owner"])
                 expected = dict(entry["details"], title=entry["name"], project_id=config["project"])
                 allowed_qa = {expected.pop("assignee_id", None)}
                 if entry["name"].startswith("QA intake "):
@@ -284,7 +293,7 @@ def build_plan(home, config, nodes, ledger):
             if current:
                 current = cli("workflow", "get", id_)
                 if (current["name"] != entry["name"] or set(current.get("project_ids", [])) - {config["project"]}
-                        or current.get("owner_id", config["owner"]) != config["owner"]
+                        or current.get("owner_id") != config["owner"]
                         or entry["details"].get("restore") != "default"):
                     raise ValueError("Created workflow is shared or has changed identity")
                 binding = cli("project", "workflow", "get", config["project"])
@@ -312,6 +321,10 @@ def build_plan(home, config, nodes, ledger):
                 current = None
             if current:
                 meta = current.get("metadata") or {}
+                if (current.get("creator_type") != "member" or current.get("creator_id") != config["owner"]
+                        or meta.get("mtw_admin_transfer")
+                        or meta.get("mtw_dispatcher_id") not in (None, config.get("dispatch"))):
+                    raise ValueError("CONTROL 管理员归属不符，禁止清理")
                 if (current["project_id"] != config["project"] or current["title"] != entry["name"]
                         or canonical_text(current.get("description")) != canonical_text(entry["details"]["description"])
                         or cli("issue", "runs", id_, "--active")):
@@ -343,6 +356,51 @@ def build_plan(home, config, nodes, ledger):
     return dict(service=service, resources=actions, worktrees=paths, branches=branches, agents=agents)
 
 
+def check_cleanup_owner(home, config, ledger):
+    """Check the live installation owner, including on interrupted cleanup retries."""
+    owner = config.get("owner")
+    if (not owner or not ledger or ledger.get("owner") != owner or not (home / "native.json").is_file()):
+        raise ValueError("只有原安装管理员的管理套件可以执行 cleanup")
+    state = load(home / "native.json")
+    if (state.get("installation_mode") != "admin" or any(state.get(k) != config.get(k) for k in SCOPE)
+            or not state.get("agents") or state["agents"][0].get("role") != "Dispatchbot"):
+        raise ValueError("只有原安装管理员的管理套件可以执行 cleanup")
+    require_operator(cli, owner)
+    node = state["agents"][0]
+    dispatcher = node.get("agent_id")
+    if not dispatcher or state.get("embedded", {}).get("dispatcher_agent") != dispatcher:
+        raise ValueError("缺少原 Dispatch 身份，禁止清理")
+    matches = [a for a in cli("agent", "list", "--include-archived") if a["id"] == dispatcher]
+    if len(matches) != 1:
+        raise ValueError("Dispatch ID changed or unavailable; refusing cleanup")
+    agent = matches[0]
+    if (agent.get("owner_id") != owner or agent.get("workspace_id") != state["workspace"]
+            or agent.get("name") != node["agent_name"]
+            or not matches_scope(state, dict(agent, instructions=(agent.get("instructions") or "").removeprefix(
+                INACTIVE + "\n")), "dispatch")):
+        raise ValueError("Dispatch 归属不符，禁止其他账号清理")
+    ids = {e["id"] for e in ledger["created"] if e["kind"] == "autopilot"}
+    for rule in project_rules(cli, config["project"]):
+        require_creator(rule, owner)
+        if rule["id"] not in ids or rule.get("workspace_id") != state["workspace"]:
+            raise ValueError("发现其他套件的项目自动化，禁止清理")
+    journal = home / "cleanup-state.json"
+    if journal.exists() and load(journal).get("scope") != {k: config[k] for k in SCOPE}:
+        raise ValueError("Cleanup checkpoint belongs to another installation")
+    # A managed project with a CONTROL and a workflow must be uninstalled
+    # through the password gate first. No cross-account filesystem cleanup.
+    workflow_ids = {e["id"] for e in ledger["created"] if e["kind"] == "workflow"}
+    if workflow_ids and state.get("control_issue"):
+        if (not agent.get("archived_at") or any(w["id"] in workflow_ids for w in cli("workflow", "list"))
+                or any(row["id"] == state["control_issue"] for row in project_issues(config, cli))
+                or project_rules(cli, config["project"])):
+            raise ValueError("请先使用 --workflow-access cleanup --whole-workflow 验证密码并卸载共享工作流")
+        config["remote_uninstalled"] = True
+    else:
+        verify_workflow(cli, config, ledger, resuming=journal.exists())
+    config["dispatch"] = dispatcher
+
+
 def cleanup(args):
     from contextlib import nullcontext
     from installation_lock import installation_lock
@@ -353,10 +411,8 @@ def cleanup(args):
 
 def _run_cleanup(args, home):
     if not home.exists():
-        # Retry a locked parent log even after the installation itself is gone.
-        print("Installation cache already absent", home)
-        prune_cache_parents(home, apply=args.apply)
-        print("Cleanup complete." if args.apply else "Cleanup preview only; no resources changed.")
+        # No ownership proof remains. Never prune a caller-supplied parent.
+        print("Installation cache absent; no resources changed", home)
         return
     # Validate the path before reading any records from it.
     safe_home(home, Path(args.repo_dir).resolve())
@@ -367,10 +423,7 @@ def _run_cleanup(args, home):
     safe_home(home, repo)
     profile.set(args.profile or config.get("profile") or None)
     check_scope(config)
-    owner = cli("user", "profile", "get")["id"]
-    if config.get("owner", owner) != owner:
-        raise ValueError("Cleanup must use the installation owner's account")
-    config["owner"] = owner
+    check_cleanup_owner(home, config, ledger)
     plan = build_plan(home, config, nodes, ledger)
     print("Cleanup", config["repository"], config["project"])
     if plan["service"]:
@@ -390,12 +443,14 @@ def _run_cleanup(args, home):
         prune_cache_parents(home, apply=False)
         print("Cleanup preview only; no resources changed.")
         return
+    check_cleanup_owner(home, config, ledger)
     # The complete scoped inventory already confirmed absent IDs. Cleanup must
     # not re-fetch deleted rules through the stricter installation/update path.
     for entry in plan["resources"]:
         if entry["kind"] != "autopilot":
             continue
         ap = cli("autopilot", "get", entry["id"])["autopilot"]
+        require_creator(ap, config["owner"])
         expected = dict(entry["details"], title=entry["name"], project_id=config["project"])
         if ap.get("id") != entry["id"] or any(ap.get(k) != v for k, v in expected.items()):
             raise ValueError("Created autopilot changed before cleanup pause")
@@ -418,10 +473,22 @@ def _run_cleanup(args, home):
     # Delete both dispatch rules before archiving nodes; recheck last queued runs.
     for entry in plan["resources"]:
         if entry["kind"] == "autopilot":
+            current = cli("autopilot", "get", entry["id"])["autopilot"]
+            require_creator(current, config["owner"])
+            expected = dict(entry["details"], title=entry["name"], project_id=config["project"])
+            if current.get("id") != entry["id"] or any(current.get(k) != v for k, v in expected.items()):
+                raise ValueError("Autopilot changed before deletion")
             cli("autopilot", "delete", entry["id"], json_output=False)
             finish("autopilot:" + entry["id"])
     for entry in plan["resources"]:
         if entry["kind"] == "control_issue":
+            control = cli("issue", "get", entry["id"])
+            meta = control.get("metadata") or {}
+            if (control.get("id") != entry["id"] or control.get("project_id") != config["project"]
+                    or control.get("creator_type") != "member" or control.get("creator_id") != config["owner"]
+                    or meta.get("mtw_admin_transfer") or meta.get("mtw_dispatcher_id") not in (None, config["dispatch"])
+                    or meta.get("mtw_native_ci_intake") or MERGE_SLOT_KEY in meta):
+                raise ValueError("CONTROL changed before deletion")
             cli("issue", "delete", entry["id"], "--yes")
             finish("control_issue:" + entry["id"])
     validate_nodes(config, nodes, cli("agent", "list", "--include-archived"))
@@ -439,6 +506,11 @@ def _run_cleanup(args, home):
             cli("view", "delete", entry["id"])
             finish("issue_view:" + entry["id"])
         elif entry["kind"] == "workflow":
+            require_operator(cli, config["owner"])
+            workflow = cli("workflow", "get", entry["id"])
+            if (workflow.get("id") != entry["id"] or workflow.get("owner_id") != config["owner"]
+                    or workflow.get("name") != entry["name"] or set(workflow.get("project_ids", [])) - {config["project"]}):
+                raise ValueError("Workflow changed before deletion")
             binding = cli("project", "workflow", "get", config["project"])
             if (binding.get("workflow") or {}).get("id") == entry["id"]:
                 cli("project", "workflow", "set", config["project"], "default")
@@ -466,6 +538,7 @@ def _run_cleanup(args, home):
                 if p.is_file() and (p.suffix in {".json", ".new"} or p.name == ".gitignore")}
     try:
         shutil.rmtree(home)
+        prune_cache_parents(home, apply=True)
     except OSError:
         # A Windows file lock can interrupt rmtree after some records are gone.
         # Restore the ownership records so the same command remains resumable.
@@ -478,7 +551,6 @@ def _run_cleanup(args, home):
                 with path.open("xb") as stream:
                     stream.write(content)
         raise
-    prune_cache_parents(home, apply=True)
     print("Cleanup complete. Cache removed. Agent history remains archived in Multica.")
 
 

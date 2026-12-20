@@ -2,14 +2,64 @@ import sys
 import copy
 import json
 import unittest
+from collections import Counter
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import provision
+import multica_api
 
 
 class RuntimeArguments(unittest.TestCase):
+    def test_tls_retry_is_bounded_to_reads(self):
+        error = SimpleNamespace(returncode=1, stderr="TLS handshake timed out")
+        ok = SimpleNamespace(returncode=0, stdout="{}")
+        with patch.object(multica_api.subprocess, "run", side_effect=[error, ok]) as run:
+            self.assertEqual(multica_api.cli("issue", "get", "ctrl"), {})
+            self.assertEqual(run.call_count, 2)
+        for command, count in [
+            (("issue", "get", "ctrl"), 2),
+            (("issue", "metadata", "set", "ctrl"), 1),
+            (("autopilot", "update", "a"), 1),
+            (("agent", "env", "set", "a"), 1),
+        ]:
+            with patch.object(multica_api.subprocess, "run", return_value=error) as run:
+                with self.assertRaises(RuntimeError):
+                    multica_api.cli(*command)
+                self.assertEqual(run.call_count, count)
+
+    def test_preview_reads_each_bound_environment_once_and_batches_release_checks(self):
+        agents, nodes = {}, []
+        for name in ("one", "two"):
+            text = f"节点 `{name}` Project `p`"
+            agents[name] = dict(id=name, name=name, owner_id="me", runtime_id="r", status="idle",
+                                instructions=text, max_concurrent_tasks=1, custom_args=provision.CODEX_ARGS)
+            nodes.append(dict(role="Devbot", engine="codex", agent_id=name, agent_name=name,
+                              preview_instructions=text + " updated"))
+
+        def api(*a):
+            if a == ("agent", "list"):
+                return list(agents.values())
+            if a == ("runtime", "list"):
+                return [dict(id="r", owner_id="me", provider="codex")]
+            if a[:2] == ("agent", "get"):
+                return agents[a[2]]
+            if a[:3] == ("agent", "env", "get"):
+                return dict(agent_id=a[3], custom_env={"GODEBUG": "manual"})
+            self.fail(a[:2])
+
+        config = dict(project="p", agents=nodes, managed_task_environment={"GODEBUG": "tlsmlkem=0"})
+        with patch.object(provision, "cli", side_effect=api) as calls, \
+                patch.object(provision, "issues", return_value=[{"id":"open", "assignee_id":"two"}]) as issues:
+            with self.assertRaisesRegex(ValueError, "open"):
+                provision.register(config, {k:"r" for k in agents}, False, owner="me")
+            issues.assert_called_once()
+            counts = Counter(c.args[:2] for c in calls.call_args_list)
+            self.assertEqual(counts, {("agent", "list"): 1, ("runtime", "list"): 1,
+                                      ("agent", "get"): 2, ("agent", "env"): 2})
+
     def test_issuebot_windows_backend_only_and_managed_switches(self):
         node = dict(role="Issuebot", engine="codex")
         expected = ["-c", "features.prefer_mxc=true", "-c", 'windows.sandbox="unelevated"']

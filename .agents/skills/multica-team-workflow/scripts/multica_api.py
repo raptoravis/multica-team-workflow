@@ -3,11 +3,30 @@
 import json
 import subprocess
 import sys
-from contextvars import ContextVar
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import ContextVar, copy_context
 from pathlib import Path
 
 workspace_id = ContextVar("workspace_id", default=None)
 profile = ContextVar("profile", default=None)
+
+# A failed handshake must never replay a mutation (even after a lost response).
+_RETRYABLE_READS = {
+    ("agent", "get"), ("agent", "list"), ("agent", "env", "get"),
+    ("autopilot", "get"), ("autopilot", "list"), ("autopilot", "runs"),
+    ("issue", "get"), ("issue", "list"), ("runtime", "list"),
+    ("workspace", "member", "list"), ("workspace", "list"), ("project", "list"),
+    ("label", "list"), ("view", "get"), ("view", "list"),
+}
+
+
+def parallel_reads(jobs):
+    """One independent context per read. Never schedule writes on this executor."""
+    if len(jobs) < 2:
+        return {key: copy_context().run(job) for key, job in jobs.items()}
+    with ThreadPoolExecutor(max_workers=min(len(jobs), 4)) as pool:
+        pending = {key: pool.submit(copy_context().run, job) for key, job in jobs.items()}
+        return {key: future.result() for key, future in pending.items()}
 
 
 def load(path):
@@ -32,14 +51,15 @@ def cli(*args, stdin=None, json_output=True):
     kwargs = {}
     if stdin is not None:
         kwargs["input"] = stdin
-    result = subprocess.run(
-        command,
-        capture_output=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=60,
-        **kwargs,
-    )
+
+    def invoke():
+        return subprocess.run(command, capture_output=True, encoding="utf-8", errors="replace", timeout=60, **kwargs)
+
+    result = invoke()
+    if (result.returncode and stdin is None
+            and (args[:2] in _RETRYABLE_READS or args[:3] in _RETRYABLE_READS)
+            and "tls handshake timed out" in result.stderr.lower()):
+        result = invoke()
     if result.returncode:
         raise RuntimeError(f"{args[:2]}: {result.stderr.strip()}")
     if not json_output:
