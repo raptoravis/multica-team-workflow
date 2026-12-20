@@ -188,8 +188,15 @@ def cli_regression(repo):
     return count
 
 
-def test_argv(command, *, windows=os.name == "nt"):
-    """Run npm through Node on Windows, without passing test arguments through cmd.exe."""
+def test_argv(command, *, cwd=None, windows=os.name == "nt"):
+    """Windows looks up the executable before switching to the subprocess cwd."""
+    if windows and cwd is not None and command[0].replace("\\", "/").removeprefix("./").lower() in (
+        ".venv/scripts/python.exe", ".venv/scripts/python",
+    ):
+        python = (cwd / ".venv" / "Scripts" / "python.exe").resolve()
+        if not python.is_relative_to(cwd) or not python.is_file():
+            raise ValueError("Missing or redirected test environment interpreter")
+        return [str(python), *command[1:]]
     if not windows or command[0].lower() not in ("npm", "npm.cmd"):
         return command
     npm = shutil.which("npm.cmd")
@@ -234,7 +241,7 @@ def record(repo, base, phase, cwd, command):
                 directory = (repo / cwd).resolve(strict=True)
                 if not directory.is_relative_to(repo):
                     raise ValueError("Test directory outside worktree")
-                subprocess.run(test_argv(command), cwd=directory, check=True, timeout=1200)
+                subprocess.run(test_argv(command, cwd=directory), cwd=directory, check=True, timeout=1200)
             elif phase != "baseline":
                 raise ValueError("A test command is required")
             if phase == "baseline":

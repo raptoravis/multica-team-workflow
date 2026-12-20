@@ -81,6 +81,19 @@ class GateTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             gate.require_green(self.repo, self.head, True)
 
+    def test_windows_pytest_uses_the_selected_directory(self):
+        cwd = self.repo / "backend"
+        exe = cwd / ".venv" / "Scripts" / "python.exe"
+        exe.parent.mkdir(parents=True)
+        args = ["-m", "pytest", "tests/test file.py"]
+        with self.assertRaisesRegex(ValueError, "interpreter"):
+            gate.test_argv([".venv/Scripts/python.exe", *args], cwd=cwd, windows=True)
+        exe.touch()
+        for path in (".venv/Scripts/python.exe", r".\.venv\Scripts\python.exe", ".venv/Scripts/python"):
+            cmd = [path, *args]
+            self.assertEqual(gate.test_argv(cmd, cwd=cwd, windows=True), [str(exe), *args])
+            self.assertEqual(gate.test_argv(cmd, cwd=cwd, windows=False), cmd)
+
     def test_windows_npm_is_resolved_before_launch_without_a_shell(self):
         entry = self.repo / "node_modules" / "npm" / "bin" / "npm-cli.js"
         entry.parent.mkdir(parents=True)

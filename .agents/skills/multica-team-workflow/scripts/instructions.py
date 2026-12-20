@@ -48,6 +48,9 @@ def template(name: str) -> str:
         )
         if name == "multica-testbot-suite":
             guard += (
+                "排队时间取本轮 agent tasks 中与 Run 的 task_id 匹配的 started_at 减去 Run.created_at，"
+                "按带时区的 ISO 时间统一为 UTC 计算。不要把本地时间当 UTC 或用当前时间代替启动时间。"
+                "Windows 后端测试使用 --cwd backend -- .venv/Scripts/python.exe -m pytest。"
                 "先在干净基线上跑受影响的测试，再生成用例或更新账本。基线失败时先定位并报告失败项，"
                 "禁止提前写入新用例或账本，也不以缩小测试范围换取全绿。"
                 "只有受影响回归及新增测试均通过后才进入发布检查，不对空暂存区运行发布检查。"

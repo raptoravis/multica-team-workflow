@@ -113,6 +113,9 @@ class InstructionContracts(unittest.TestCase):
                     self.assertEqual(dispatch.call_args.kwargs["task_id"], "t")
 
     def test_publishers_bind_one_trigger_and_one_publication_checker(self):
+        testbot = instructions.template("multica-testbot-suite")
+        self.assertIn("started_at 减去 Run.created_at", testbot)
+        self.assertIn("统一为 UTC", testbot)
         for name, trigger, checker in (
             ("multica-scanbot-catalog", "SCAN", "feature_catalog.py"),
             ("multica-testbot-suite", "TEST", "playwright_agents.py"),
