@@ -159,6 +159,9 @@ def put(issue, key, value):
 
 ISSUE_KINDS = ("bug", "opt", "refactor", "feature", "qa", "ci", "control")
 ISSUE_PREFIX = re.compile(r"^\[(" + "|".join(ISSUE_KINDS) + r"|QA Session|CI Repair)\]\s*")
+# Older sessions put the dispatch date before the feature or refactor target.
+QA_DATE_PREFIX = r"\d{4}-\d{2}-\d{2}[ \t]+(?=[^\s/])"
+QA_TITLE_PREFIX = rf"\[(?:qa|QA Session)\][ \t]+(?:{QA_DATE_PREFIX})?"
 
 
 def issue_title(title, kind):
@@ -169,6 +172,8 @@ def issue_title(title, kind):
     while body.startswith(("mtw:", "mtw-")):
         body = body[4:].lstrip()
     body = ISSUE_PREFIX.sub("", body)
+    if kind == "qa":
+        body = re.sub("^" + QA_DATE_PREFIX, "", body)
     if not body:
         raise ValueError("Missing MTW issue title")
     return f"mtw:[{kind}] {body}"

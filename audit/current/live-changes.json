@@ -1,8 +1,8 @@
 {
   "README.md": {
     "selected_sha256": null,
-    "live_sha256": "ecd711ebd0e206a81a5182794e47b24da852bd070b61364e3a3db97c6cfe2bc2",
-    "reason": "Operator documentation covers publisher preflight, the dev E2E gate, catalog deltas, mtw:[kind] issue titles, QA deployment waits and finding snapshot coverage. Document merged Dev dispatch and branch CI polling, recovery and migration. Describe snapshot retries and sanitized failure diagnostics."
+    "live_sha256": "0c1e57a60406aaa300fd94ddb1ef2b554ec47fadb1788b112a35a364a3bea14d",
+    "reason": "Operator documentation covers publisher preflight, the dev E2E gate, catalog deltas, mtw:[kind] issue titles with date-free QA sessions, QA deployment waits and finding snapshot coverage. Document merged Dev dispatch and branch CI polling, recovery and migration. Describe snapshot retries and sanitized failure diagnostics."
   },
   ".agents/skills/multica-team-workflow/templates/multica-qabot-runner.tmpl": {
     "selected_sha256": "9d5e0766314df01abd1bde4db5581d54ef0f71eb7085fb76e1e2ca2702ddc23a",

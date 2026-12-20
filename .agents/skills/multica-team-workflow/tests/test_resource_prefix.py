@@ -11,6 +11,13 @@ from native_autopilots import TITLES, known_titles
 
 
 class Prefix(unittest.TestCase):
+    def test_only_qa_titles_drop_the_leading_dispatch_date(self):
+        title = "mtw:[qa] 2026-12-20 ad-landing-launch-promo / plaza-refresh"
+        expected = "mtw:[qa] ad-landing-launch-promo / plaza-refresh"
+        self.assertEqual(r.issue_title(title, "qa"), expected)
+        self.assertEqual(r.issue_title(expected, "qa"), expected)
+        self.assertEqual(r.issue_title("2026-12-20 outage", "bug"), "mtw:[bug] 2026-12-20 outage")
+
     def test_managed_names_and_legacy_enqueue(self):
         import multica_api as api
         from native_contract import WORKFLOW_LABELS
@@ -168,7 +175,7 @@ class Prefix(unittest.TestCase):
                 raise AssertionError(args)
             with patch.object(r, "cli", side_effect=api):
                 r.migrate_sessions(home, c, True)
-            self.assertEqual(item["title"], "mtw:[qa] 2026-12-18 login")
+            self.assertEqual(item["title"], "mtw:[qa] login")
 
 
 if __name__ == "__main__":

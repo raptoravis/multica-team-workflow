@@ -1563,8 +1563,7 @@ class NativeDispatchTests(unittest.TestCase):
         created = [i for iid, i in io.issues.items() if iid.startswith("issue-")]
         self.assertTrue(any("qa_mode=refactor" in i["description"] for i in created))
         refactor_session = next(i for i in created if "qa_mode=refactor" in i["description"])
-        self.assertTrue(refactor_session["title"].startswith("mtw:[qa] "))
-        self.assertIn(" refactor:", refactor_session["title"])
+        self.assertTrue(refactor_session["title"].startswith("mtw:[qa] refactor:"))
         self.assertEqual(nd.REFACTOR_TARGET_RE.search(refactor_session["description"])[1],
                          nd.REFACTOR_TARGET_RE.search(refactor_session["title"])[1])
         self.assertEqual(refactor_session["description"].count(nd.budget_line("refactor")), 1)

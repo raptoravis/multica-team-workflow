@@ -14,7 +14,7 @@ import general_followup as followup
 import general_quality as quality
 import general_metrics
 from installation_lock import installation_lock
-from multica_api import check_scope, cli, load, parallel_reads
+from multica_api import QA_TITLE_PREFIX, check_scope, cli, load, parallel_reads
 from native_autopilots import GENERAL_RULES, general_rule_matches, rule_specs
 from native_contract import CONTROL_LABEL, matches_control, parse_candidate, scope_digest
 from setup_workflow import matches_scope
@@ -201,7 +201,7 @@ def report(state, data, mode, now, issue=None, offset=0):
             counts["新增QA会话"] += new
             counts["已完成QA会话"] += touched and done
             if touched and done:
-                match = re.search(r"\[(?:qa|QA Session)\]\s+\d{4}-\d{2}-\d{2}\s+([a-z0-9][a-z0-9._-]{1,80})", row["title"])
+                match = re.search(QA_TITLE_PREFIX + r"([a-z0-9][a-z0-9._-]{1,80})", row["title"])
                 if match and " refactor:" not in row["title"]:
                     features.add(match[1])
         pr = str(meta.get("mtw_pr") or "")

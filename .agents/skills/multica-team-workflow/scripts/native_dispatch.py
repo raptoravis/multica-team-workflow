@@ -94,9 +94,11 @@ NON_CODE_CI_FAIL_RE = re.compile(
 )
 QA_SESSION_MARKER_RE = re.compile(r"^MTW_QA_SESSION\s+(\S+)\s+(\S+)\s*$", re.M)
 CI_REPAIR_MARKER_RE = re.compile(r"^MTW_BRANCH_CI\s+(\S+)\s+([0-9a-f]{40})\s+(\S+)\s*$", re.M)
-FEATURE_ID_RE = re.compile(r"(?:功能\s*ID[：:]\s*`?|\[(?:qa|QA Session)\]\s+\d{4}-\d{2}-\d{2}\s+)([a-z0-9][a-z0-9._-]{1,80})")
+FEATURE_ID_RE = re.compile(
+    rf"(?:功能\s*ID[：:]\s*`?|{multica_api.QA_TITLE_PREFIX})" r"([a-z0-9][a-z0-9._-]{1,80})"
+)
 REFACTOR_TARGET_RE = re.compile(
-    r"(?:重构目标\s*ID[：:]\s*`?|\[(?:qa|QA Session)\]\s+\d{4}-\d{2}-\d{2}\s+refactor:)([a-z0-9][a-z0-9._-]{1,100})"
+    rf"(?:重构目标\s*ID[：:]\s*`?|{multica_api.QA_TITLE_PREFIX}refactor:)" r"([a-z0-9][a-z0-9._-]{1,100})"
 )
 QA_BUDGET_LINE = "MTW_NATIVE_QA_BUDGET 3"
 QA_FINDINGS_LINE = "MTW_NATIVE_QA_FINDINGS 1"
@@ -3657,11 +3659,10 @@ class NativeDispatcher:
             )
             nonce = uuid.uuid4().hex
             now_ts = int(self.io.now().timestamp())
-            today = self.io.now().astimezone(ZoneInfo(POLICY["quota_reset_timezone"])).strftime("%Y-%m-%d")
             if refactor_w:
                 qa_w = refactor_w
                 target = self._select_next_refactor_target(tip, all_issues)
-                title = multica_api.issue_title(f"{today} refactor:{target['target_id']}", "qa")
+                title = multica_api.issue_title(f"refactor:{target['target_id']}", "qa")
                 desc = self._build_refactor_session_description(nonce, tip, target)
             else:
                 target = self._select_next_qa_target(tip, all_issues)
@@ -3669,7 +3670,7 @@ class NativeDispatcher:
                     break
                 qa_w = target["worker"]
                 fid = target["feature"]["id"].strip()
-                title = multica_api.issue_title(f"{today} {fid}", "qa")
+                title = multica_api.issue_title(fid, "qa")
                 if target["path"]:
                     title += " / " + target["path"]["id"]
                 desc = self._build_qa_session_description(nonce, tip, target)

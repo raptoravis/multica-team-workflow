@@ -50,6 +50,13 @@ def sessions(io):
 
 
 class QAPathTests(unittest.TestCase):
+    def test_session_title_starts_with_feature_and_preserves_path(self):
+        io = catalog([path()])
+        dispatch(io)
+        issue, = sessions(io)
+        self.assertEqual(issue["title"], "mtw:[qa] gameplay-dialogue / opening")
+        self.assertEqual(nd.FEATURE_ID_RE.search(issue["title"])[1], "gameplay-dialogue")
+
     def test_tip_outage_defers_only_deployment_handoffs(self):
         for maintenance in ("", "handoff-only"):
             with self.subTest(maintenance=maintenance):

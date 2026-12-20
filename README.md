@@ -2,7 +2,9 @@
 
 MTW 在 Multica 创建的 Bot、标签、自动化、工作流和共享视图统一以 `mtw:` 开头。只有 Issue 标题用 `mtw:[kind] 标题`，例如 `mtw:[bug] 保存失败`。缺陷、新功能、优化、重构分别用 `bug`、`feature`、`opt`、`refactor`，后两者共用 `mtw:type:optimization` 标签。QA 会话、CI 修复和调度控制单分别用 `qa`、`ci`、`control`。
 
-更新时会为能核实来源的历史工单补齐前缀，包括已关闭的工单。旧优化单缺少重构标记时默认用 `opt`。正在运行的业务单和 QA 会话留到下次更新处理，人工创建的工单保持原题。
+QA 会话标题直接显示功能和路径（如 `mtw:[qa] login / mobile`）或重构目标（如 `mtw:[qa] refactor:auth`）。创建日期可在工单详情中查看。
+
+更新时会为能核实来源的历史工单补齐前缀，并移除 QA 会话标题开头的日期，包括已关闭的工单。旧优化单缺少重构标记时默认用 `opt`。正在运行的业务单和 QA 会话留到下次更新处理，人工创建的工单保持原题。
 
 [安装技能](.agents/skills/multica-team-workflow/SKILL.md) · [向导](.agents/skills/multica-team-workflow/scripts/wizard.py) · [自动化检查](.github/workflows/contracts.yml)
 

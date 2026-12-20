@@ -55,7 +55,7 @@ class GeneralbotTests(unittest.TestCase):
                 issue(4, "mtw:type:bug", when="2026-12-20T16:00:00Z"),
                 issue(5, "mtw:type:qa-session"), issue(6, "mtw:need-human", status="closed", when="2026-12-10T00:00:00Z")]
         rows[1]["title"] = "mtw:[QA Session] 2026-12-20 profile-page"
-        rows[4]["title"] = "mtw:[qa] 2026-12-20 account-page"
+        rows[4]["title"] = "mtw:[qa] account-page / settings"
         rows[0]["metadata"]["mtw_candidate"] = ":".join(["1.nonce.dev.agent", "a"*40, "b"*40, "-", "-", "c"*40])
         self.data["issues"] = rows
         result = gb.report(self.state, self.data, "daily", NOW)
