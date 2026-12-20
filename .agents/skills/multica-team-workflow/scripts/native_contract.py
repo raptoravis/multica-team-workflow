@@ -8,10 +8,10 @@ from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 PROTOCOL = 1
+LEGACY_CI_TRIGGER = "MTW_NATIVE_CI_REPAIR"
 DISPATCH_TRIGGERS = {
     "dev": "MTW_NATIVE_DISPATCH",
     "qa": "MTW_NATIVE_QA_DISPATCH",
-    "ci": "MTW_NATIVE_CI_REPAIR",
     "audit": "MTW_NATIVE_AUDIT",
 }
 

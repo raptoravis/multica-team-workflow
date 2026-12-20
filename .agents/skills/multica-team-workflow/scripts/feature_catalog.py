@@ -74,6 +74,41 @@ def split_categories(repo, tip, path, data):
     return groups
 
 
+def catalog_delta(config, head, rev):
+    """Classify a terminal Testbot publication separately from product drift."""
+    from playwright_agents import TEST_MANIFEST_PATH, is_testbot_allowed_path
+
+    repo = config["repo_dir"]
+    def changed_since(base):
+        raw = subprocess.check_output(
+            ["git", "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-only", "-z",
+             base, rev, "--", ".", ":(exclude).mtw/features/**"], cwd=repo, timeout=15)
+        return set(raw.decode("utf8").split("\0")) - {""}
+
+    paths = changed_since(head)
+    if not paths:
+        return "none"
+    grant = (config.get("test_git_authorization") or {}).get("scope") or {}
+    if TEST_MANIFEST_PATH not in paths or not all(
+            is_testbot_allowed_path(path, playwright_root=grant.get("playwright_root", ""),
+                                    playwright_test_dir=grant.get("playwright_test_dir", "tests/e2e"))
+            for path in paths):
+        return "behind"
+    try:
+        manifest = read_catalog_file(repo, rev, TEST_MANIFEST_PATH)
+        parent = git(repo, "rev-list", "--parents", "-1", rev).split()
+        if (isinstance(manifest, dict) and manifest.get("format") == "mtw-tests-manifest-v1"
+                and manifest.get("scope") == scope_digest(config) and isinstance(manifest.get("items"), dict)
+                and parent == [rev, manifest.get("last_verified_sha")]
+                and git(repo, "show", "-s", "--format=%s", rev)
+                == "test(mtw): update automated test suite " + scope_digest(config)
+                and paths == changed_since(parent[1])):
+            return "test_assets_only"
+    except (ValueError, RuntimeError):
+        pass
+    return "behind"
+
+
 def catalog_summary(config, *, allow_local_ref=False):
     repo = config["repo_dir"]
     if repository_id(repo) != config["repository"]:
@@ -127,9 +162,8 @@ def catalog_summary(config, *, allow_local_ref=False):
         return dict(status="empty", path=path, tip=tip, categories=0, features=0)
     categories, features = validate_features(repo, rev, path, data)
     git(repo, "merge-base", "--is-ancestor", data["head"], rev)
-    changed = git(repo, "diff", "--no-ext-diff", "--name-only", data["head"], rev,
-                  "--", ".", ":(exclude).mtw/features/**")
-    return dict(status="behind" if changed or rev != tip else "valid", path=path, tip=tip,
+    delta = catalog_delta(config, data["head"], rev)
+    return dict(status="behind" if delta == "behind" or rev != tip else "valid", delta=delta, path=path, tip=tip,
                 head=data["head"], categories=categories, features=features)
 
 
@@ -206,11 +240,13 @@ def check_publication(repo, config, path, mode, base, *, committed=False):
 
 
 if __name__ == "__main__":
+    from publisher_check import require_local
     parser = argparse.ArgumentParser(description=check_publication.__doc__)
     for option in ("repo", "workspace", "project", "repository", "branch", "path", "base"):
         parser.add_argument("--" + option, required=True)
     parser.add_argument("--mode", choices=("allow", "split"), required=True)
     parser.add_argument("--committed", action="store_true")
     args = parser.parse_args()
+    require_local(args.repo)
     print(json.dumps(check_publication(args.repo, vars(args), args.path, args.mode, args.base,
                                        committed=args.committed)))

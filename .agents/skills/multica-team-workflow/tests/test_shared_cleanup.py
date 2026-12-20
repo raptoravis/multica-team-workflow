@@ -63,6 +63,8 @@ class SharedCleanup(unittest.TestCase):
             return self.views[cmd[2]]
         if cmd[:2] == ("autopilot","list"):
             return dict(autopilots=list(self.rules.values()))
+        if cmd[:2] == ("autopilot", "get"):
+            return dict(autopilot=copy.deepcopy(self.rules[cmd[2]]))
         if cmd[:2] == ("workflow","list"):
             return [self.flow] if self.flow else []
         if cmd[:3] == ("project","workflow","get") and not self.bound:
@@ -91,6 +93,25 @@ class SharedCleanup(unittest.TestCase):
             return fixture.SharedAccess.api(self, *cmd, **kw)
         self.writes.append((cmd, None))
         return {}
+
+    def test_uninstall_recognizes_only_verified_legacy_ci(self):
+        from native_autopilots import legacy_ci_spec
+        ci = dict(self.rule, id="ci-ap", title="mtw:CI失败Dev修复", status="paused",
+                  description=legacy_ci_spec(self.cfg)["prompt"])
+        self.rules["ci-ap"] = ci
+        for change in (dict(assignee_id="qa"), dict(created_by_id="other"), dict(description="unrelated")):
+            self.rules["ci-ap"] = dict(ci, **change)
+            with self.assertRaises(ValueError):
+                self.call("cleanup", whole_workflow=True)
+        self.rules["ci-ap"] = ci
+        self.rules["duplicate"] = dict(ci, id="duplicate", title="mtw:CI失败修复自动化")
+        with self.assertRaises(ValueError):
+            self.call("cleanup", whole_workflow=True)
+        del self.rules["duplicate"]
+        self.assertFalse(self.writes)
+        self.apply("cleanup", whole_workflow=True)
+        self.assertFalse(self.rules)
+        self.assertNotIn((("autopilot", "update", "ci-ap", "--status", "active"), None), self.writes)
 
     def test_member_selection_is_explicit_and_preview_never_changes_state(self):
         for options in ({}, dict(whole_workflow=True, target_user="bob"), dict(target_user="unknown")):

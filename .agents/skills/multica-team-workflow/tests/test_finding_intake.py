@@ -76,6 +76,14 @@ class FindingTests(unittest.TestCase):
         title = "保存时白屏" if agent == "qa" else "保存后页面空白"
         return intake.submit(self.server.client(agent), "p", "s", "ctrl", agent, self.token, title, "steps")
 
+    def test_finding_title_is_prefixed_once(self):
+        for agent, kind, title in (("qa", "opt", "保存失败"), ("test", "bug", " mtw:保存失败 "),
+                                   ("qa", "refactor", "mtw:[refactor] 保存失败"), ("qa", "bug", "mtw-保存失败")):
+            with self.subTest(agent=agent, title=title):
+                server = Server()
+                intake.submit(server.client(agent), "p", "s", "ctrl", agent, self.token, title, "steps", kind)
+                self.assertEqual(server.rows[0]["title"], f"mtw:[{kind}] 保存失败")
+
     def test_inflight_create_then_stale_snapshot_with_different_title(self):
         entered, release = threading.Event(), threading.Event()
 
@@ -150,11 +158,12 @@ class FindingTests(unittest.TestCase):
             self.assertEqual(copy_context().run(intake.main, common + ["scan"]), 0)
             snapshot = json.loads(output.getvalue())["snapshot"]
             command = common + ["create", "--scope", "s", "--control", "ctrl", "--agent", "qa",
-                                "--snapshot", snapshot, "--title", "保存失败", "--description-file", str(evidence)]
+                                "--snapshot", snapshot, "--kind", "bug", "--title", "保存失败", "--description-file", str(evidence)]
             self.assertEqual(copy_context().run(intake.main, command), 0)
             self.assertEqual(copy_context().run(intake.main, command), 2)
         self.assertEqual(self.server.create_count, 1)
         self.assertTrue(self.server.rows[0]["description"].startswith("复现\n\nMTW_FINDING "))
+        self.assertEqual(self.server.rows[0]["title"], "mtw:[bug] 保存失败")
         self.assertEqual(json.loads(output.getvalue().splitlines()[-1])["status"], "rescan")
 
     def test_project_pagination_and_custom_statuses(self):
@@ -170,6 +179,98 @@ class FindingTests(unittest.TestCase):
         self.token = data["snapshot"]
         self.server.rows[-1]["description"] = "新复现步骤"
         self.assertEqual(self.publish("test")["status"], "rescan")
+
+    def test_moving_offset_cannot_hide_edited_issue(self):
+        for totals in (False, True):
+            with self.subTest(totals=totals):
+                server = Server()
+                server.rows = [issue(f"old-{n}") for n in range(102)]
+                cli = server.client("qa")
+                token = intake.scan(cli, "p")["snapshot"]
+                server.rows.pop(0)
+                server.rows[-1]["description"] = "unreviewed edit"
+                offsets = []
+
+                def moving(*args, **kwargs):
+                    if args[:2] != ("issue", "list"):
+                        return cli(*args, **kwargs)
+                    offset = int(args[args.index("--offset") + 1])
+                    offsets.append(offset)
+                    if offsets == [0, 100]:
+                        server.rows.pop(0)  # The edited row slides back to offset 99.
+                    page = dict(issues=server.rows[offset:offset+100], has_more=offset+100 < len(server.rows))
+                    if totals:
+                        page.update(total=len(server.rows), offset=offset)
+                    return page
+
+                result = intake.submit(moving, "p", "s", "ctrl", "qa", token, "title", "steps")
+                self.assertEqual(result["status"], "rescan")
+                self.assertEqual(offsets, [0, 100] if totals else [0, 100, 0])
+                self.assertEqual(server.create_count, 0)
+                self.assertEqual(intake.reservations(cli, "p", "s", "ctrl"), {})
+
+    def test_unstable_creation_readback_retries_inventory_only(self):
+        self.server.rows = [issue("first"), issue("second")]
+        cli = self.server.client("qa")
+        token = intake.scan(cli, "p")["snapshot"]
+        shifted = False
+
+        def moving(*args, **kwargs):
+            nonlocal shifted
+            page = cli(*args, **kwargs)
+            if args[:2] == ("issue", "list") and self.server.create_count:
+                page["total"] = len(self.server.rows)
+                if not shifted:
+                    self.server.rows.pop(0)
+                    shifted = True
+            return page
+
+        result = intake.submit(moving, "p", "s", "ctrl", "qa", token, "title", "steps")
+        self.assertEqual(result["status"], "created")
+        self.assertTrue(shifted)
+        self.assertEqual(self.server.create_count, 1)
+        self.assertEqual(intake.reservations(cli, "p", "s", "ctrl"), {})
+
+    def test_concurrent_completions_do_not_invalidate_review(self):
+        self.server.rows = [issue("45"), issue("46"), issue("61")]
+        self.token = intake.scan(self.server.client("qa"), "p")["snapshot"]
+        self.server.rows[0].update(status="done")
+        self.server.rows[1].update(status="custom", status_category="closed")
+        self.server.rows[2].update(status="in_review", status_category="started")
+        self.assertEqual(self.publish("qa")["status"], "created")
+        self.assertEqual(self.server.create_count, 1)
+
+    def test_removal_cannot_mask_unreviewed_material(self):
+        for change in ("new", "reopen", "title", "description"):
+            with self.subTest(change=change):
+                self.server.rows = [issue("45"), issue("46"), issue("47", status="done")]
+                self.token = intake.scan(self.server.client("qa"), "p")["snapshot"]
+                self.server.rows[0].update(status="cancelled")
+                if change == "new":
+                    self.server.rows.append(issue("48"))
+                elif change == "reopen":
+                    self.server.rows[2].update(status="todo")
+                else:
+                    self.server.rows[1][change] = "变更"
+                self.assertEqual(self.publish("qa")["status"], "rescan")
+                self.assertEqual(self.server.create_count, 0)
+
+    def test_empty_set_requires_matching_project_and_snapshot_version(self):
+        for self.token in ("0" * 64, "v2.", intake.scan(self.server.client("qa"), "other")["snapshot"]):
+            self.assertEqual(self.publish("qa")["status"], "rescan")
+        self.server.rows = [issue("45")]
+        self.token = intake.scan(self.server.client("qa"), "p")["snapshot"]
+        self.server.rows[0].update(status="done")
+        self.assertEqual(self.publish("qa")["status"], "created")
+
+    def test_large_snapshot_is_bounded_and_fails_closed_on_edit(self):
+        self.server.rows = [issue(f"existing-{i}") for i in range(500)]
+        self.token = intake.scan(self.server.client("qa"), "p")["snapshot"]
+        self.assertLess(len(self.token), 16000)
+        self.server.rows[-1]["title"] = "changed"
+        self.assertEqual(self.publish("qa")["status"], "rescan")
+        self.token = intake.scan(self.server.client("qa"), "p")["snapshot"]
+        self.assertEqual(self.publish("qa")["status"], "created")
 
     def test_bad_pages_and_control_fail_closed(self):
         for page in (dict(issues=[]), dict(issues=[], has_more=True),
@@ -194,5 +295,6 @@ class FindingTests(unittest.TestCase):
             rendered = instructions.render(body, values)
             self.assertIn('finding_intake.py" --workspace workspace --project project scan', rendered)
             self.assertIn('finding_intake.py" --workspace workspace --project project create', rendered)
+            self.assertIn('--kind KIND --title "标题"', rendered)
             self.assertIn("--control " + ("control" if "testbot" in role else "CLAIM_CONTROL"), rendered)
             self.assertNotIn("multica issue create", rendered)

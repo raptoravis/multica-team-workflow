@@ -1,0 +1,285 @@
+"""Run-scoped Testbot evidence. A failed or interrupted check blocks this Run."""
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import socket
+import subprocess
+import tempfile
+import time
+
+from installation_lock import installation_lock
+import multica_api
+from publisher_check import require_local
+from resources import save
+from runtime_bundle import installed_home
+from setup_workflow import repository_id
+import testbot_deploy as deploy
+
+
+def git(repo, *args):
+    return subprocess.check_output(["git", "--no-replace-objects", *args], cwd=repo, timeout=60).decode().strip()
+
+
+def daemon_task_id(repo):
+    """Recover a missing task ID from the exact daemon workdir and two live platform records."""
+    from native_autopilots import rule_specs
+
+    home = installed_home(__file__)
+    if not home:
+        raise ValueError("Missing Multica task ID outside an installed release")
+    state = multica_api.load(home / "native.json")
+    nodes = [n for n in state["agents"] if n.get("role") == "Testbot"]
+    if (len(nodes) != 1 or Path(nodes[0]["working_directory"]).resolve() != Path(repo).resolve()
+            or repository_id(repo) != state["repository"]):
+        raise ValueError("Testbot worktree mismatch")
+    node = nodes[0]
+    aid = node["agent_id"]
+    rid = state["test_autopilot_id"]
+    workspace = state["workspace"]
+    directory = Path(os.environ.get("MULTICA_TASK_WORK_DIR") or Path.cwd())
+    context = directory / ".multica" / "daemon_task_context.json"
+    if (not directory.is_absolute() or context.resolve() != context or not context.is_file()
+            or os.environ.get("MULTICA_AGENT_ID", aid) != aid
+            or os.environ.get("MULTICA_WORKSPACE_ID", workspace) != workspace):
+        raise ValueError("Missing or conflicting Multica task context; launch in the original task workdir")
+    marker = multica_api.load(context)
+    if marker.get("managed_by") != "multica-daemon-task" or marker.get("agent_id") != aid:
+        raise ValueError("Testbot daemon context mismatch")
+
+    token = multica_api.workspace_id.set(workspace)
+    profile = multica_api.profile.set(state.get("profile") or None)
+    try:
+        live = multica_api.parallel_reads({
+            "rule": lambda: multica_api.cli("autopilot", "get", rid)["autopilot"],
+            "runs": lambda: multica_api.cli("autopilot", "runs", rid, "--limit", "10")["runs"],
+            "tasks": lambda: multica_api.cli("agent", "tasks", aid, "--limit", "20"),
+        })
+    finally:
+        multica_api.profile.reset(profile)
+        multica_api.workspace_id.reset(token)
+    expected = dict(id=rid, workspace_id=workspace, project_id=state["project"], status="active",
+                    created_by_type="member", created_by_id=state["owner"], execution_mode="run_only",
+                    assignee_type="agent", assignee_id=aid, description=rule_specs(state)["test"]["prompt"])
+    if any(live["rule"].get(k) != v for k, v in expected.items()):
+        raise ValueError("Testbot automation inactive or changed")
+    tasks = [row for row in live["tasks"] if row.get("status") == "running"]
+    runs = [row for row in live["runs"] if row.get("status") == "running"]
+    if len(tasks) != 1 or len(runs) != 1:
+        raise ValueError("No unique live Testbot Run")
+    task, run = tasks[0], runs[0]
+    if (task.get("workspace_id") != workspace or task.get("agent_id") != aid
+            or task.get("runtime_id") != state["bindings"][node["agent_name"]]
+            or task.get("kind") != "autopilot" or not task.get("work_dir")
+            or Path(task["work_dir"]) != directory or run.get("autopilot_id") != rid
+            or run.get("source") not in ("manual", "schedule") or not run.get("id")
+            or task.get("autopilot_run_id") != run["id"] or task.get("id") != run.get("task_id")):
+        raise ValueError("Testbot task and Run do not match the daemon workdir")
+    return task["id"]
+
+
+def receipt_path(repo):
+    task = os.environ.get("MULTICA_TASK_ID")
+    if not task:
+        try:
+            task = daemon_task_id(repo)
+        except (OSError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError) as error:
+            raise ValueError("Unable to verify live Testbot identity") from error
+    if not re.fullmatch(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}", task):
+        raise ValueError("Missing Multica task ID")
+    folder = Path(git(repo, "rev-parse", "--absolute-git-dir"))
+    path = folder / f"mtw-testbot-{task}.json"
+    if not folder.is_absolute() or path.is_symlink() or path.resolve() != path:
+        raise ValueError("Invalid Testbot receipt path")
+    return path
+
+
+def read_state(path, base):
+    if not path.exists():
+        return {"base": base, "task": path.stem, "checks": 0}
+    state = json.loads(path.read_text(encoding="utf8"))
+    if state["base"] != base or state["task"] != path.stem or state["status"] != "passed":
+        raise ValueError("Testbot baseline changed or this Run has a failed or incomplete test")
+    return state
+
+
+def checked_tree(repo, base, *, committed=False):
+    head = git(repo, "rev-parse", "HEAD")
+    if not committed and head != base:
+        raise ValueError("Testbot HEAD changed")
+    if git(repo, "ls-files", "--others", "--exclude-standard") or git(repo, "diff", "--name-only"):
+        raise ValueError("Unstaged changes would invalidate test evidence")
+    tree = git(repo, "write-tree")
+    if committed and git(repo, "rev-parse", "HEAD^{tree}") != tree:
+        raise ValueError("Index differs from the commit")
+    return tree
+
+
+def check_report(data, minimum):
+    stats = data["stats"]
+    if (data.get("errors") != [] or type(stats["expected"]) is not int or stats["expected"] < minimum
+            or any(stats[key] != 0 for key in ("unexpected", "flaky", "skipped"))):
+        raise ValueError("Incomplete or non-green Playwright report")
+    return stats["expected"]
+
+
+def wait_for_port(port):
+    # Other worktrees run their own Vite fixtures. Do not reuse a foreign server.
+    deadline = time.monotonic() + 120
+    while True:
+        with socket.socket() as probe:
+            probe.settimeout(1)
+            if probe.connect_ex(("127.0.0.1", port)) != 0:
+                return
+        if time.monotonic() >= deadline:
+            raise ValueError(f"Local Playwright port {port} is busy")
+        time.sleep(2)
+
+
+def smoke(repo):
+    """The two local suites have independent loopback servers and need no deployment."""
+    root = repo / "frontend"
+    total = 0
+    for name, minimum, port in (("director-transport", 7, 15191), ("conversation-notice", 17, 15263)):
+        wait_for_port(port)
+        with tempfile.TemporaryDirectory(prefix="mtw-playwright-") as temp:
+            report = Path(temp) / "report.json"
+            cmd = ["node", "node_modules/@playwright/test/cli.js", "test",
+                   "--config", f"tests/playwright/playwright.{name}.config.ts", f"{name}.spec.ts",
+                   "--retries=0", "--workers=1", "--reporter=json", "--output", str(Path(temp) / "results")]
+            if name == "conversation-notice":
+                cmd.append("--project=chromium")
+            local = ",".join(filter(None, [os.getenv("NO_PROXY"), "127.0.0.1", "localhost"]))
+            result = subprocess.run(cmd, cwd=root, timeout=360,
+                                    env=dict(os.environ, PLAYWRIGHT_JSON_OUTPUT_FILE=str(report), NO_PROXY=local))
+            data = json.loads(report.read_text(encoding="utf8"))
+            print(name, data["stats"], flush=True)
+            if result.returncode:
+                raise ValueError(f"{name} failed, exit {result.returncode}")
+            total += check_report(data, minimum)
+    return total
+
+
+CLI_MINIMUM = 64
+CLI_CASES = (
+    "full CLI workflow:",
+    *("asset transaction preserves the previous tree and can retry after " + fault
+      for fault in ("last digest mismatch", "partial staging write", "project rename")),
+)
+
+
+def cli_regression(repo):
+    """Keep TAP output private, including test fixtures and failure diagnostics."""
+    root = repo / "packages" / "doki-cli"
+    files = sorted(path.relative_to(root).as_posix() for path in (root / "tests").glob("*.test.mjs"))
+    if not files or not root.resolve().is_relative_to(repo.resolve()):
+        raise ValueError("CLI suite unavailable")
+    result = subprocess.run(["node", "--test", "--test-reporter=tap", *files], cwd=root,
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=240)
+    lines = result.stdout.decode("utf8", errors="replace").splitlines()
+    passed = [line for line in lines if re.match(r"^ok \d+ - ", line)]
+    count = len(passed)
+    summary = [f"# tests {count}", f"# pass {count}", "# fail 0", "# cancelled 0", "# skipped 0", "# todo 0"]
+    if (result.returncode or count < CLI_MINIMUM or any(lines.count(row) != 1 for row in summary)
+            or any(sum(line.split(" - ", 1)[1].startswith(case) for line in passed) != 1 for case in CLI_CASES)):
+        raise ValueError(f"CLI suite failed or incomplete (exit {result.returncode}, passed {count})")
+    return count
+
+
+def test_argv(command, *, windows=os.name == "nt"):
+    """Run npm through Node on Windows, without passing test arguments through cmd.exe."""
+    if not windows or command[0].lower() not in ("npm", "npm.cmd"):
+        return command
+    npm = shutil.which("npm.cmd")
+    node = shutil.which("node.exe")
+    if npm and node:
+        entry = Path(npm).parent / "node_modules" / "npm" / "bin" / "npm-cli.js"
+        if entry.is_file():
+            return [node, str(entry), *command[1:]]
+    raise ValueError("npm CLI unavailable; use node with the test runner entry point")
+
+
+def record(repo, base, phase, cwd, command):
+    repo = repo.resolve(strict=True)
+    path = receipt_path(repo)
+    with installation_lock(path, "Testbot check"):
+        state = read_state(path, base)
+        state["status"] = "running"
+        save(path, state)  # Interrupted processes must never leave an older green receipt.
+        try:
+            if git(repo, "rev-parse", "HEAD") != base:
+                raise ValueError("Testbot HEAD changed")
+            if phase == "baseline":
+                require_local(repo, clean=True)
+                if state.get("baseline"):
+                    raise ValueError("This Run already recorded its baseline")
+                if repository_id(repo) == deploy.DOKI:
+                    state["browser_tests"] = smoke(repo)
+                    if deploy.is_dev(repo):
+                        state["cli_tests"] = cli_regression(repo)
+                        state["online_e2e"] = deploy.online(repo, base, git)
+                elif not command:
+                    raise ValueError("A baseline test command is required")
+            elif not state.get("baseline"):
+                raise ValueError("Run the baseline first")
+            if phase == "final":
+                tree = checked_tree(repo, base)
+                if "tree" in state and state["tree"] != tree:
+                    raise ValueError("Staged tree changed between final tests; restart verification in a new Run")
+                if tree == git(repo, "rev-parse", "HEAD^{tree}"):
+                    raise ValueError("No staged test changes")
+            if command:
+                directory = (repo / cwd).resolve(strict=True)
+                if not directory.is_relative_to(repo):
+                    raise ValueError("Test directory outside worktree")
+                subprocess.run(test_argv(command), cwd=directory, check=True, timeout=1200)
+            elif phase != "baseline":
+                raise ValueError("A test command is required")
+            if phase == "baseline":
+                require_local(repo, clean=True)
+                state["baseline"] = True
+            if phase == "final":
+                if checked_tree(repo, base) != tree:
+                    raise ValueError("Test files changed during verification")
+                state["tree"] = tree
+            state.update(status="passed", checks=state["checks"] + 1)
+        except BaseException:
+            state["status"] = "failed"
+            save(path, state)
+            raise
+        save(path, state)
+        return state
+
+
+def require_green(repo, base, committed):
+    path = receipt_path(repo)
+    with installation_lock(path, "Testbot publication"):
+        state = read_state(path, base)
+        if not state.get("baseline") or state["checks"] < 2 or state.get("tree") != checked_tree(repo, base, committed=committed):
+            raise ValueError("Missing successful verification for this task, base and exact publication tree")
+        if repository_id(repo) == deploy.DOKI:
+            if state.get("browser_tests", 0) < 24:
+                raise ValueError("Missing mandatory local browser regressions")
+            if deploy.is_dev(repo):
+                if type(state.get("cli_tests")) is not int or state["cli_tests"] < CLI_MINIMUM:
+                    raise ValueError("Missing mandatory CLI regression evidence")
+                deploy.verify_receipt(repo, base, state.get("online_e2e"), git)
+        return state["checks"]
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--repo", required=True, type=Path)
+    parser.add_argument("--base", required=True)
+    parser.add_argument("--phase", required=True, choices=("baseline", "check", "final"))
+    parser.add_argument("--cwd", default=".")
+    parser.add_argument("command", nargs=argparse.REMAINDER)
+    args = parser.parse_args()
+    require_local(args.repo)
+    command = args.command[1:] if args.command[:1] == ["--"] else args.command
+    try:
+        print(json.dumps(record(args.repo, args.base, args.phase, args.cwd, command)))
+    except (ValueError, KeyError, OSError, subprocess.SubprocessError) as exc:
+        parser.exit(1, f"Testbot gate blocked: {exc}\n")

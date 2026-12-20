@@ -50,6 +50,7 @@ from native_contract import (
     verify_merge_grant,
 )
 from setup_workflow import WORKFLOW_VERSION, matches_scope
+from publisher_check import personal_identity_error
 
 VERIFY_STAGES = frozenset({
     "mtw:verify:stage-1",
@@ -826,19 +827,7 @@ class NativeVerifier:
     # Action: deliver (100% deterministic mtw:verify:deliver)
     # ------------------------------------------------------------------
     def _personal_identity_error(self, worktree):
-        """Check effective Git identities without writing config or exposing personal data."""
-        fields = []
-        for key in ("user.name", "user.email"):
-            rc, value, _ = self.io.git(worktree, "config", "--global", "--includes", "--get", key, check=False)
-            if rc or not value:
-                return "global_git_identity_unavailable"
-            fields.append(value)
-        expected = f"{fields[0]} <{fields[1]}>"
-        for key in ("GIT_AUTHOR_IDENT", "GIT_COMMITTER_IDENT"):
-            rc, value, _ = self.io.git(worktree, "var", key, check=False)
-            if rc or value.rsplit(" ", 2)[0] != expected:
-                return "global_git_identity_mismatch"
-        return None
+        return personal_identity_error(worktree, self.io.git)
 
     def deliver(self, *, commit_message=None, pr_title=None, pr_body_file=None, pr_attribution=None):
         ctx = self._load_context()

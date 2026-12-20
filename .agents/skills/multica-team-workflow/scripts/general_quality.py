@@ -73,10 +73,9 @@ def read_quality(state):
             manifest = doc["items"]
     except (ValueError, RuntimeError):
         pass  # No usable ledger is different from zero coverage.
-    changed = git(repo, "diff", "--no-ext-diff", "--no-textconv", "--name-only", index["head"], rev,
-                  "--", ".", ":(exclude).mtw/features/**", ":(exclude).mtw/tests/**", timeout=15)
+    delta = catalog.catalog_delta(state, index["head"], rev)
     return dict(tip=rev, baseline=index["head"], groups=groups, manifest=manifest, includes=includes,
-                catalog_behind=bool(changed))
+                catalog_behind=delta == "behind", catalog_delta=delta)
 
 
 def sessions(state, rows):
@@ -148,7 +147,8 @@ def coverage(state, rows, source, now):
             area["full_qa"] += tested == len(paths) and bool(paths)
         areas[category] = dict(area)
         totals.update(area)
-    return dict(tip=source["tip"], baseline=source["baseline"], catalog_behind=source.get("catalog_behind"), manifest=manifest is not None,
+    return dict(tip=source["tip"], baseline=source["baseline"], catalog_behind=source.get("catalog_behind"),
+                catalog_delta=source.get("catalog_delta"), manifest=manifest is not None,
                 totals=dict(totals), areas=areas, gaps=gaps)
 
 

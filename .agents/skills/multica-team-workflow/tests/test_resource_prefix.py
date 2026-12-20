@@ -11,6 +11,62 @@ from native_autopilots import TITLES, known_titles
 
 
 class Prefix(unittest.TestCase):
+    def test_managed_names_and_legacy_enqueue(self):
+        import multica_api as api
+        from native_contract import WORKFLOW_LABELS
+        from issue_views import VIEW_LABELS
+        for name in [*WORKFLOW_LABELS, *VIEW_LABELS]:
+            self.assertTrue(name.startswith("mtw:"), name)
+        catalog = {name: name for name in WORKFLOW_LABELS}
+        for qa, title in ((True, "[QA Session] today"), (False, "保存失败"), (False, "mtw:保存失败")):
+            with patch.object(api, "labels", return_value=catalog), patch.object(api, "issues", return_value=[]), \
+                    patch.object(api, "cli", return_value={"id": "i"}) as cli:
+                api.enqueue("p", qa, title, "details")
+                args = cli.call_args_list[0].args
+                expected = "mtw:[qa] today" if qa else "mtw:[bug] 保存失败"
+                self.assertEqual(args[args.index("--title") + 1], expected)
+
+    def test_only_verified_inactive_mtw_issues_are_backfilled_once(self):
+        from native_contract import scope_digest
+        with tempfile.TemporaryDirectory() as d:
+            home = Path(d).resolve()
+            c = dict(owner="o", workspace="w", project="p", repository="r", branch="dev")
+            origins = dict(qa_origin_agent_ids=["qa"], issue_origin_agent_ids=["issue"], test_origin_agent_ids=["test"])
+            save(home / "native.json", dict(c, agents=[dict(agent_id="disp")], embedded=origins))
+            def row(key, agent="qa", **changes):
+                item = dict(id=key, title="标题", project_id="p", creator_type="agent", creator_id=agent,
+                            metadata=dict(mtw_native_scope=scope_digest(c)),
+                            labels=[dict(name="mtw:source:" + agent + "bot"), dict(name="mtw:type:bug")])
+                return dict(item, **changes)
+            opt = [dict(name="mtw:source:qabot"), dict(name="mtw:type:optimization")]
+            rows = [row("qa"), row("test", "test"), row("issue", "issue"),
+                    row("opt", title="mtw:加速", labels=opt),
+                    row("refactor", title="mtw:[refactor] 重构", labels=opt),
+                    row("feature", "issue", labels=[dict(name="mtw:source:issuebot"), dict(name="mtw:type:feature")]),
+                    row("ci", "disp", title="[CI Repair] dev", labels=[dict(name="mtw:type:ci-repair")]),
+                    row("user", creator_type="user"), row("unknown", creator_id="other"),
+                    row("wrong-role", creator_id="test"), row("wrong-project", project_id="x"),
+                    row("wrong-scope", metadata={}), row("active"), row("done", title="mtw:[bug] 已有")]
+            by_id = {x["id"]: x for x in rows}
+            updates = []
+            def api(_, action, key, *args):
+                if action == "list":
+                    return dict(issues=rows, has_more=False)
+                if action == "runs":
+                    return ["run"] if key == "active" else []
+                if action == "update":
+                    expected = {"opt": "mtw:[opt] 加速", "feature": "mtw:[feature] 标题", "ci": "mtw:[ci] dev"}
+                    self.assertEqual(args, ("--title", expected.get(key, "mtw:[bug] 标题"), "--no-start"))
+                    updates.append(key)
+                    by_id[key]["title"] = args[1]
+                return by_id[key].copy()
+            with patch.object(r, "cli", side_effect=api):
+                r.migrate_sessions(home, c)
+                self.assertEqual(updates, [])
+                r.migrate_sessions(home, c, True)
+                r.migrate_sessions(home, c, True)
+            self.assertEqual(updates, ["qa", "test", "issue", "opt", "feature", "ci"])
+
     def test_all_automation_titles_have_prefix_and_accept_old_exact_ids(self):
         for lane, title in TITLES.items():
             self.assertTrue(title.startswith("mtw:"))
@@ -112,7 +168,7 @@ class Prefix(unittest.TestCase):
                 raise AssertionError(args)
             with patch.object(r, "cli", side_effect=api):
                 r.migrate_sessions(home, c, True)
-            self.assertEqual(item["title"], "mtw:[QA Session] 2026-12-18 login")
+            self.assertEqual(item["title"], "mtw:[qa] 2026-12-18 login")
 
 
 if __name__ == "__main__":

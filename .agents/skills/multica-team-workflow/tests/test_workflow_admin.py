@@ -21,7 +21,7 @@ class WorkflowAuthorization(unittest.TestCase):
                           agents=[dict(role="Dispatchbot", agent_id="dispatcher")])
         self.account = "me"
         self.role = "admin"
-        self.rules = [dict(id="dev", title="mtw:Dispatchbot派发Dev", project_id="p", workspace_id="ws",
+        self.rules = [dict(id="dev", title="mtw:Dispatchbot派发Dev处理工单", project_id="p", workspace_id="ws",
                            created_by_type="member", created_by_id="me", assignee_id="dispatcher", status="paused")]
         self.agent = dict(id="dispatcher", owner_id="me", workspace_id="ws")
         self.rows = [dict(id="ctrl", project_id="p", metadata=dict(mtw_dispatcher_id="dispatcher"))]

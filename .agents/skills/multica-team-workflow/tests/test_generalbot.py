@@ -54,7 +54,8 @@ class GeneralbotTests(unittest.TestCase):
                 issue(2, "mtw:type:qa-session"), issue(3, "mtw:type:dispatch-control"),
                 issue(4, "mtw:type:bug", when="2026-12-20T16:00:00Z"),
                 issue(5, "mtw:type:qa-session"), issue(6, "mtw:need-human", status="closed", when="2026-12-10T00:00:00Z")]
-        rows[1]["title"] = rows[4]["title"] = "mtw:[QA Session] 2026-12-20 profile-page"
+        rows[1]["title"] = "mtw:[QA Session] 2026-12-20 profile-page"
+        rows[4]["title"] = "mtw:[qa] 2026-12-20 account-page"
         rows[0]["metadata"]["mtw_candidate"] = ":".join(["1.nonce.dev.agent", "a"*40, "b"*40, "-", "-", "c"*40])
         self.data["issues"] = rows
         result = gb.report(self.state, self.data, "daily", NOW)
@@ -64,7 +65,7 @@ class GeneralbotTests(unittest.TestCase):
         self.assertEqual(result["counts"]["候选提交"], 1)
         self.assertEqual(result["counts"]["有合并记录"], 1)
         self.assertEqual(result["counts"]["已完成QA会话"], 2)
-        self.assertEqual(result["qa_features"], ["profile-page"])
+        self.assertEqual(result["qa_features"], ["account-page", "profile-page"])
         self.assertEqual(result["matched"], 3)
         self.assertFalse(any(result["risks"].values()))
         self.assertNotIn("Private title", str(result["summary"]))

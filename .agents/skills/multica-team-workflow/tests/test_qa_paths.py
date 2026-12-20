@@ -1,6 +1,7 @@
 import base64
 import json
 import unittest
+from unittest.mock import patch
 from datetime import timedelta
 
 from test_native_dispatch import FakeIO, SHA_BASE, SHA_TIP, make_config, nd, scope_digest
@@ -49,6 +50,133 @@ def sessions(io):
 
 
 class QAPathTests(unittest.TestCase):
+    def test_tip_outage_defers_only_deployment_handoffs(self):
+        for maintenance in ("", "handoff-only"):
+            with self.subTest(maintenance=maintenance):
+                io = catalog([path()])
+                io.issues["ctrl-1"]["metadata"]["mtw_native_maintenance"] = maintenance
+                for iid, result in (("a", "awaiting_deploy"), ("b", "done")):
+                    ticket = f"100.{iid}.qa.agent-qa"
+                    meta = dict(mtw_ticket=ticket, mtw_native_scope=io.scope, mtw_result=ticket + ":" + result,
+                                mtw_native_claim=json.dumps(dict(ticket=ticket, agent="agent-qa", role="qa",
+                                                                 run_id=iid, state="assigned")))
+                    if result == "awaiting_deploy":
+                        meta["mtw_native_wait"] = "deploy"
+                    io.add_issue(iid, status="in_progress", assignee="agent-qa",
+                                 labels=("mtw:type:qa-session",), metadata=meta)
+                    io.runs[iid].append(dict(id=iid, agent_id="agent-qa", status="completed"))
+                with patch.object(io, "gh", side_effect=RuntimeError("offline")):
+                    report = dispatch(io)
+                self.assertIn(dict(id="a", reason="github_read_unavailable"), report["blocked"])
+                waiting = io.issues["a"]["metadata"]
+                self.assertNotIn("mtw_consumed", waiting)
+                self.assertNotIn("mtw_native_deploy_wait", waiting)
+                self.assertEqual(io.issues["b"]["status"], "done")
+                self.assertEqual(report["dispatched"], 0)
+                dispatch(io)
+                self.assertEqual(waiting["mtw_consumed"], waiting["mtw_ticket"])
+                self.assertEqual(json.loads(waiting["mtw_native_deploy_wait"])["count"], 1)
+
+    def test_deployment_workflow_outage_preserves_wait_and_dispatches_other_todo(self):
+        io = catalog([path()])
+        waiting = io.add_issue("waiting", labels=("mtw:type:qa-session",),
+                               metadata=dict(mtw_native_scope=io.scope, mtw_native_wait="deploy"))
+        other = io.add_issue("other", labels=("mtw:type:qa-session",), metadata=dict(mtw_native_scope=io.scope))
+        original = io.gh
+
+        def offline(*args, **kwargs):
+            if "actions/runs" in args[1]:
+                raise RuntimeError("offline")
+            return original(*args, **kwargs)
+
+        with patch.object(io, "gh", side_effect=offline):
+            report = dispatch(io)
+        self.assertIn(dict(id="waiting", reason="github_read_unavailable"), report["blocked"])
+        self.assertEqual(waiting["metadata"]["mtw_native_wait"], "deploy")
+        self.assertIsNone(waiting["assignee_id"])
+        self.assertEqual(other["assignee_id"], "agent-qa")
+
+    def test_deploy_wait_is_scoped_to_target_and_current_wait(self):
+        io = catalog([path()])
+        dispatch(io)
+        issue, = sessions(io)
+        meta = issue["metadata"]
+        now = int(io.now().timestamp())
+        meta.update(mtw_native_deploy_wait=json.dumps(dict(since=now-43000, count=1, run_id="old")),
+                    mtw_native_wait="deploy", mtw_result=meta["mtw_ticket"] + ":awaiting_deploy")
+        io.runs[issue["id"]][0]["status"] = "completed"
+        dispatch(io)
+        self.assertEqual(issue["status"], "todo")
+        record = json.loads(meta["mtw_native_deploy_wait"])
+        self.assertEqual((record["tip"], record["since"], record["count"]), (SHA_TIP, now, 1))
+        self.assertEqual(nd.qa_deploy_record(meta, SHA_TIP, now+5, record["run_id"]), record)
+        self.assertEqual(nd.qa_deploy_record(meta, SHA_TIP, now+5, "second")["count"], 2)
+        io.gh_responses["actions/runs"] = {"workflow_runs": [dict(name="Deploy dev", status="in_progress")]}
+        io.now_dt += timedelta(hours=2)
+        io.gh_responses["git/ref/heads/dev"]["object"]["sha"] = SHA_BASE
+        dispatch(io)
+        current = json.loads(meta["mtw_native_deploy_wait"])
+        self.assertEqual((current["tip"], current["since"], current["count"]), (SHA_BASE, now+7200, 0))
+        self.assertNotIn("mtw:need-human", nd.issue_labels(issue))
+        io.now_dt += timedelta(minutes=90)
+        dispatch(io)
+        self.assertIn("mtw:need-human", nd.issue_labels(issue))
+
+    def test_only_current_preflight_can_end_active_wait(self):
+        io = catalog([path()])
+        dispatch(io)
+        issue, = sessions(io)
+        meta = issue["metadata"]
+        meta["mtw_native_deploy_wait"] = json.dumps(dict(tip=SHA_TIP, since=1, count=1))
+        meta["mtw_native_preflight"] = json.dumps(dict(ticket="old", status="ok"))
+        dispatch(io)
+        self.assertIn("mtw_native_deploy_wait", meta)
+        meta["mtw_native_preflight"] = json.dumps(dict(ticket=meta["mtw_ticket"], status="ok"))
+        dispatch(io)
+        self.assertNotIn("mtw_native_deploy_wait", meta)
+
+    def test_same_build_wait_stays_bounded_and_keeps_gate_on_failure(self):
+        for outcome in ("third_wait", "failure"):
+            with self.subTest(outcome=outcome):
+                io = catalog([path()])
+                dispatch(io)
+                issue, = sessions(io)
+                meta = issue["metadata"]
+                meta.update(mtw_native_wait="deploy", mtw_result=meta["mtw_ticket"] + ":awaiting_deploy")
+                if outcome == "third_wait":
+                    meta["mtw_native_deploy_wait"] = json.dumps(dict(
+                        tip=SHA_TIP, since=int(io.now().timestamp())-60, count=2, run_id="another"))
+                io.runs[issue["id"]][0]["status"] = "completed"
+                dispatch(io)
+                if outcome == "failure":
+                    io.gh_responses["actions/runs"] = {"workflow_runs": [
+                        dict(name="Deploy dev", status="completed", conclusion="failure")]}
+                    dispatch(io)
+                self.assertIn("mtw:need-human", nd.issue_labels(issue))
+                self.assertEqual(meta["mtw_consumed"], meta["mtw_ticket"])
+                self.assertEqual(meta["mtw_native_wait"], "deploy")
+
+    def test_successful_deploy_rechecks_before_fresh_qa_and_drops_stale_timer(self):
+        io = catalog([path()])
+        dispatch(io)
+        issue, = sessions(io)
+        meta = issue["metadata"]
+        ticket = meta["mtw_ticket"]
+        meta.update(mtw_native_wait="deploy", mtw_result=ticket + ":awaiting_deploy")
+        io.runs[issue["id"]][0]["status"] = "completed"
+        dispatch(io)
+        io.gh_responses["actions/runs"] = {"workflow_runs": [
+            dict(name="Deploy dev", status="completed", conclusion="success")]}
+        dispatch(io)
+        self.assertNotEqual(meta["mtw_ticket"], ticket)
+        self.assertNotIn("mtw_native_wait", meta)
+        meta["mtw_result"] = meta["mtw_ticket"] + ":human"
+        for run in io.runs[issue["id"]]:
+            run["status"] = "completed"
+        dispatch(io)
+        self.assertNotIn("mtw_native_deploy_wait", meta)
+        self.assertIn("mtw:need-human", nd.issue_labels(issue))
+
     def test_catalog_rejects_malformed_paths(self):
         item = dict(id="test", name="test", focus="focus", change="change", commit=SHA_BASE)
         data = dict(format="mtw-features-v1", head=SHA_BASE, categories={"cat": [item]})
@@ -114,6 +242,26 @@ class QAPathTests(unittest.TestCase):
         self.assertEqual(quote["requires"], [])
         self.assertIn("ops_write", disabled["requires"])
         self.assertEqual(qa_paths.paths_for(dict(feature, focus="新的场景"), True), [None])
+
+    def test_doki_dialogue_splits_legacy_and_combined_paths_without_granting_ops(self):
+        combined = "触发流式台词重试，并在含多张 V3 遭遇提案卡的场景逐张选择验证。"
+        feature = dict(id="v3-post-action-npc-reaction-english-opening",
+                       focus=f"1) NPC；2) 草稿；3) {combined}；4) 英文")
+        retry = dict(path("retry", ["story_zh"]), focus=combined)
+        explicit = dict(feature, paths=[retry])
+        for source in (feature, explicit):
+            paths = qa_paths.paths_for(source, True)
+            by_id = {p["id"]: p for p in paths}
+            self.assertIn("speech_retry_wait", by_id["retry"]["focus"])
+            self.assertIn("proposalToken", by_id["encounter"]["expected"])
+            self.assertEqual(by_id["stream-fault"]["requires"], ["story_zh", "ops_write"])
+            worker = dict(qa_paths=True, qa_capabilities=qa_paths.CAPABILITIES)
+            self.assertEqual([p["id"] for p in paths if not qa_paths.supports(worker, p)], ["stream-fault"])
+            self.assertEqual(qa_paths.paths_for(dict(source, paths=paths), True), paths)
+        self.assertEqual(qa_paths.paths_for(explicit, False), [retry])
+        self.assertEqual(qa_paths.paths_for(dict(explicit, id="other"), True), [retry])
+        restricted = dict(explicit, paths=[dict(retry, requires=["story_zh", "ops_write"])])
+        self.assertEqual(qa_paths.paths_for(restricted, True), restricted["paths"])
 
     def test_human_and_paused_work_do_not_spawn_duplicates(self):
         for held in ("human", "dependency"):

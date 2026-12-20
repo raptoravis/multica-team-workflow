@@ -170,6 +170,8 @@ class AutomaticProgress(unittest.TestCase):
 
     def test_no_spare_waits_then_retries_and_stops_at_budget(self):
         cfg, io, item = fixtures.NativeDispatchTests()._finished_dev()
+        io.gh_responses["git/ref/heads/dev"] = {"object": {"sha": fixtures.SHA_TIP}}
+        io.gh_responses["actions/runs?branch=dev&event=push"] = {"total_count": 0, "workflow_runs": []}
         meta = item["metadata"]
         for attempt in (1, 2, 3):
             meta["mtw_result"] = meta["mtw_ticket"] + ":retry"
@@ -240,6 +242,7 @@ class AutomaticProgress(unittest.TestCase):
 
     def test_merged_checks_outage_isolated_from_next_issue_then_recovers(self):
         cfg, io = fixtures.NativeDispatchTests()._merged_issue()
+        io.gh_responses["actions/runs?branch=dev&event=push"] = {"total_count": 0, "workflow_runs": []}
         io.add_issue("other", labels=("mtw:type:bug", "mtw:source:qabot", "mtw:attempt:0"),
                      metadata=dict(mtw_native_scope=cfg["native_scope"]))
         original = io.gh

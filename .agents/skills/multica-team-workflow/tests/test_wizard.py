@@ -165,7 +165,8 @@ class Discovery(unittest.TestCase):
         rule = dict(id="existing", title="Native dispatch p", project_id="p", status="paused")
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp).resolve()
-            for title in ("Native dispatch p", "派发Devbot自动化", "mtw-派发Devbot自动化", "mtw:派发Devbot自动化", "mtw:Dispatchbot派发Dev"):
+            for title in ("Native dispatch p", "派发Devbot自动化", "mtw-派发Devbot自动化", "mtw:派发Devbot自动化",
+                          "mtw:Dispatchbot派发Dev", "mtw:Dispatchbot派发Dev开发", "mtw:Dispatchbot派发Dev处理工单"):
                 args = argparse.Namespace(mode="admin", team=True)
                 with patch.object(w, "cli", return_value={"autopilots": [dict(rule, title=title)]}) as remote:
                     self.assertTrue(w.select_project_mode(args, home, scope))

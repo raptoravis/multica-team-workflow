@@ -1,6 +1,7 @@
 """Multica 0.15 JSON interface. Use a dedicated, fixed CLI profile."""
 
 import json
+import re
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -156,6 +157,23 @@ def put(issue, key, value):
     )
 
 
+ISSUE_KINDS = ("bug", "opt", "refactor", "feature", "qa", "ci", "control")
+ISSUE_PREFIX = re.compile(r"^\[(" + "|".join(ISSUE_KINDS) + r"|QA Session|CI Repair)\]\s*")
+
+
+def issue_title(title, kind):
+    """Format an MTW issue without stacking current or legacy type markers."""
+    if kind not in ISSUE_KINDS:
+        raise ValueError("Unknown MTW issue kind")
+    body = title.strip()
+    while body.startswith(("mtw:", "mtw-")):
+        body = body[4:].lstrip()
+    body = ISSUE_PREFIX.sub("", body)
+    if not body:
+        raise ValueError("Missing MTW issue title")
+    return f"mtw:[{kind}] {body}"
+
+
 def enqueue(project, qa, title, description):
     catalog = labels()
     kind = "mtw:type:qa-session" if qa else "mtw:type:bug"
@@ -171,7 +189,7 @@ def enqueue(project, qa, title, description):
         "--project",
         project,
         "--title",
-        title,
+        issue_title(title, "qa" if qa else "bug"),
         "--description-stdin",
         "--status",
         "todo",

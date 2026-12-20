@@ -60,7 +60,8 @@ def catalog_policy():
         + json.dumps(example, ensure_ascii=False) + "。功能内稳定唯一小写短 ID，profile 仅 "
         + "/".join(PROFILES) + "。requires 通常 []，仅 dokiworlds dev 用 " + "/".join(sorted(CAPABILITIES))
         + "，私有试玩、免费生成或通话按需标注。需平台写或付费分别标 ops_write、paid，保留缺口，"
-        "与普通路径分开。核实首次重试与后续节流的区别，预期故障与实际异常分开。"
+        "与普通路径分开。Doki 的流式重试提示（仅页面模拟）、多张遭遇提案卡、服务端故障注入"
+        "（dialogue_fail stream 需 ops_write）分别列路径。核实首次重试与后续节流的区别，预期故障与实际异常分开。"
     )
 
 
@@ -108,17 +109,42 @@ _LEGACY = {
 }
 
 
+def _split_dialogue_retry(paths):
+    """Bridge the combined retry step until the split Doki catalog reaches dev."""
+    if any(p["id"] in {"encounter", "stream-fault"} for p in paths):
+        return paths
+    for i, path in enumerate(paths):
+        if (path["id"] == "retry" and path["profile"] == "gameplay"
+                and path["requires"] == ["story_zh"] and "流式台词重试" in path["focus"]
+                and "遭遇提案卡" in path["focus"]):
+            split = [
+                dict(path, focus="仅在当前页模拟 SSE speech_retry_wait 和恢复，不使用 GM 故障命令。",
+                     expected="本轮重试次数、倒计时准确，恢复后提示消失，台词只显示一次。标注模拟范围。"),
+                dict(path, id="encounter", focus="同轮展示多张 V3 遭遇提案卡，逐张验证。",
+                     expected="按 proposalToken 独立展示和选择，换轮不串位。"),
+                dict(path, id="stream-fault", requires=["story_zh", "ops_write"],
+                     focus="仅在授权 dev 流程中对免费对话执行 dialogue_fail stream。",
+                     expected="服务端同一请求流内重试并恢复，台词与结算仅一次。客户端模拟不能替代。"),
+            ]
+            result = paths[:i] + split + paths[i + 1:]
+            validate_paths({"paths": result})
+            return result
+    return paths
+
+
 def paths_for(feature, doki):
     validate_paths(feature)
+    dialogue = doki and feature["id"] == "v3-post-action-npc-reaction-english-opening" and not feature.get("regression")
     if "paths" in feature:
-        return feature["paths"]
+        return _split_dialogue_retry(feature["paths"]) if dialogue else feature["paths"]
     schema = _LEGACY.get(feature["id"]) if doki and not feature.get("regression") else None
     if schema:
         pieces = re.split(r"(?:^|；)\s*\d+\)\s*", feature["focus"].strip())
         if len(pieces) == len(schema) + 1 and not pieces[0] and all(
                 keyword in part for (*_, keyword), part in zip(schema, pieces[1:])):
-            return [dict(id=key, profile=profile, requires=req, focus=part, expected=part)
-                    for (key, profile, req, _), part in zip(schema, pieces[1:])]
+            paths = [dict(id=key, profile=profile, requires=req, focus=part, expected=part)
+                     for (key, profile, req, _), part in zip(schema, pieces[1:])]
+            return _split_dialogue_retry(paths) if dialogue else paths
     return [None]
 
 

@@ -107,7 +107,7 @@ def main():
         enqueue(
             config["project"],
             True,
-            "[QA Session] " + datetime.now().isoformat(timespec="minutes"),
+            datetime.now().isoformat(timespec="minutes"),
             "按 QA 节点说明执行探索测试并记录覆盖范围。",
         )
         return

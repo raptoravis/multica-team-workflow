@@ -7,7 +7,7 @@ from native_autopilots import TITLES, TERMINAL
 from native_contract import (BOT_PAUSE_PREFIX, MERGE_SLOT_KEY, matches_control, scope_digest)
 from setup_workflow import matches_scope
 from workflow_admin import project_issues, project_rules, require_admin
-from workflow_access import canonical, require, roots, shared_rule
+from workflow_access import canonical, require, roots, shared_rule, shared_rule_titles
 
 WORKERS = {"dev", "qa", "review", "verify"}
 ADMINS = {"dispatch", "scan", "test", "general", "issue"}
@@ -127,7 +127,7 @@ def rules(api, scope, targets, whole):
     result = []
     if whole:
         for row in listed:
-            lane = next((key for key, title in TITLES.items() if title == row["title"]), None)
+            lane = next((key for key in TITLES if row["title"] in shared_rule_titles(key, scope["project"])), None)
             require(lane, "存在无法识别的托管规则")
             rule = shared_rule(api, scope, lane)
             role = ("general" if lane.startswith("general_") else lane if lane in ("test", "scan") else "dispatch")

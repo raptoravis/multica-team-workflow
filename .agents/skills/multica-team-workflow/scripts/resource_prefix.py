@@ -1,7 +1,7 @@
 """One-time, exact-ID installation migration for managed resource display names."""
 
 from pathlib import Path
-from multica_api import cli, load
+from multica_api import cli, issue_title, load, tags
 from resources import save
 
 
@@ -25,9 +25,11 @@ def migrate_resources(home, config, apply=False):
     for entry in data["created"]:
         kind, id_, name = entry["kind"], entry["id"], entry["name"]
         # Autopilots are migrated in-place by native_autopilots.install_rules() via TITLES.
-        if kind not in {"workflow", "control_issue"} or name.startswith("mtw:"):
+        if kind not in {"workflow", "control_issue"}:
             continue
-        target = prefixed(name)
+        target = issue_title(name, "control") if kind == "control_issue" else prefixed(name)
+        if name == target:
+            continue
         pending = dict(kind=kind, id=id_, old_name=name, name=target)
         if journal.exists() and load(journal) != pending:
             raise ValueError("Another managed resource rename needs recovery")
@@ -67,41 +69,63 @@ def migrate_resources(home, config, apply=False):
 
 
 def migrate_sessions(home, config, apply=False):
-    """Only internal sessions created by this installation's pinned Dispatch."""
-    from native_contract import scope_digest
+    """Backfill internal and business issues with a verified MTW origin."""
+    from native_contract import CI_REPAIR_LABEL, FEATURE_LABEL, QA_OPTIMIZATION_LABEL, scope_digest, work_item_source_valid
     path = Path(home) / "native.json"
     if not path.exists():
         return
     state = load(path)
-    if any(state.get(k) != config.get(k) for k in ("workspace", "project", "owner", "repository")):
-        raise ValueError("QA session prefix migration scope changed")
+    if any(state.get(k) != config.get(k) for k in ("workspace", "project", "owner", "repository", "branch")):
+        raise ValueError("Issue prefix migration scope changed")
     dispatcher = (state.get("agents") or [{}])[0].get("agent_id")
     if not dispatcher:
         return
+    scope = scope_digest(config)
+    origins = state.get("embedded") or {}
+    if origins.get("native_scope", scope) != scope or origins.get("dispatcher_agent", dispatcher) != dispatcher:
+        raise ValueError("Issue origin registry changed")
     rows, seen, offset = [], set(), 0
     while True:
         page = cli("issue", "list", "--project", config["project"], "--include-closed", "--limit", "100", "--offset", str(offset))
         batch = page["issues"]
         if any(i["id"] in seen for i in batch) or (page.get("has_more") and not batch):
-            raise ValueError("Incomplete internal session inventory")
+            raise ValueError("Incomplete project issue inventory")
         rows.extend(batch)
         seen.update(i["id"] for i in batch)
         if not page.get("has_more"):
             break
         offset += len(batch)
-    def owned(item):
-        return (item.get("project_id") == config["project"] and item.get("creator_type") == "agent"
+    def managed_kind(item):
+        if work_item_source_valid(item, origins.get("qa_origin_agent_ids", []),
+                                  origins.get("issue_origin_agent_ids", []), scope, config["project"],
+                                  origins.get("test_origin_agent_ids", [])):
+            if QA_OPTIMIZATION_LABEL in tags(item):
+                return "refactor" if item["title"].removeprefix("mtw:").startswith("[refactor]") else "opt"
+            return "feature" if FEATURE_LABEL in tags(item) else "bug"
+        if (item.get("project_id") == config["project"] and item.get("creator_type") == "agent"
                 and item.get("creator_id") == dispatcher
-                and item.get("metadata", {}).get("mtw_native_scope") == scope_digest(config)
-                and any(label["name"] == "mtw:type:qa-session" for label in item.get("labels", [])))
+                and (item.get("metadata") or {}).get("mtw_native_scope") == scope):
+            title = item["title"].removeprefix("mtw:")
+            if title.startswith(("[QA Session]", "[qa]")) and "mtw:type:qa-session" in tags(item):
+                return "qa"
+            if title.startswith(("[CI Repair]", "[ci]")) and CI_REPAIR_LABEL in tags(item):
+                return "ci"
+
     for item in rows:
-        if not item["title"].startswith("[QA Session]") or not owned(item):
+        kind = managed_kind(item)
+        if not kind:
             continue
-        print("Prefix internal QA session", item["id"], item["title"])
+        target = issue_title(item["title"], kind)
+        if target == item["title"]:
+            continue
+        print("Prefix MTW issue", item["id"], target)
         if apply:
             fresh = cli("issue", "get", item["id"])
-            if not owned(fresh) or fresh["title"] != item["title"] or cli("issue", "runs", item["id"], "--active"):
-                raise ValueError("Internal session changed or still running; preserve for review")
-            cli("issue", "update", item["id"], "--title", "mtw:" + item["title"], "--no-start")
-            if cli("issue", "get", item["id"])["title"] != "mtw:" + item["title"]:
-                raise ValueError("Internal session rename not confirmed")
+            if fresh["id"] != item["id"] or managed_kind(fresh) != kind or fresh["title"] != item["title"]:
+                raise ValueError("MTW issue changed; preserve for review")
+            if cli("issue", "runs", item["id"], "--active"):
+                print("Defer active MTW issue until next update", item["id"])
+                continue
+            cli("issue", "update", item["id"], "--title", target, "--no-start")
+            if cli("issue", "get", item["id"])["title"] != target:
+                raise ValueError("MTW issue rename not confirmed")

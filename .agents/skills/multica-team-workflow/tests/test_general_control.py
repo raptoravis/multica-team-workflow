@@ -90,7 +90,12 @@ class Control(unittest.TestCase):
             self.runs.insert(0, dict(id="new", autopilot_id="ap", source="manual", status="running",
                                      triggered_at=datetime.now(timezone.utc).isoformat()))
         elif a[:2] == ("issue", "metadata"):
-            if a[2] == "set":
+            if a[3] == self.item["id"]:
+                self.assertEqual(a[2], "delete")
+                self.assertIn("mtw:need-human", ops.labels(self.item))
+                del self.item["metadata"][a[5]]
+                self.item["revision"] += 1
+            elif a[2] == "set":
                 self.control["metadata"][a[5]] = a[-1]
             else:
                 del self.control["metadata"][a[5]]
@@ -99,6 +104,7 @@ class Control(unittest.TestCase):
             self.item.update(status="todo", revision=6)
         elif a[:2] == ("issue", "assign"):
             self.assertIn("--unassign", a)
+            self.assertNotIn("--no-start", a)
             self.item.update(assignee_id=None, revision=7)
         elif a[:3] == ("issue", "label", "remove"):
             self.item["labels"].pop()
@@ -126,6 +132,55 @@ class Control(unittest.TestCase):
         self.assertEqual(self.item["metadata"]["mtw_ticket"], self.ticket)
         with self.assertRaises(ValueError):
             self.call()
+
+    def test_deploy_escalation_resets_timer_before_release_and_keeps_deploy_gate(self):
+        self.args.unblock, self.args.evidence = "P-1", "e"
+        meta = self.item["metadata"]
+        meta.update(mtw_result=self.ticket + ":awaiting_deploy", mtw_native_wait="deploy",
+                    mtw_native_deploy_wait=json.dumps(dict(since=1, count=1, run_id="old")))
+        self.assertTrue(self.preview()["plan"]["awaiting_deploy"])
+        self.assertEqual(self.call()["result"], "awaiting_dispatch")
+        self.assertEqual([w[1] for w in self.writes], ["status", "assign", "metadata", "label"])
+        self.assertNotIn("mtw_native_deploy_wait", meta)
+        self.assertEqual(meta["mtw_native_wait"], "deploy")
+        self.assertEqual(meta["mtw_result"], self.ticket + ":awaiting_deploy")
+
+    def test_deploy_unblock_requires_consumed_qa_wait_and_fresh_review(self):
+        self.args.unblock, self.args.evidence = "P-1", "e"
+        meta = self.item["metadata"]
+        meta.update(mtw_result=self.ticket + ":awaiting_deploy")
+        with self.assertRaises(ValueError):
+            self.preview()
+        meta["mtw_native_wait"] = "deploy"
+        self.preview()
+        meta["mtw_native_deploy_wait"] = '{"count":2}'
+        with self.assertRaises(ValueError):
+            self.call()
+        meta["mtw_consumed"] = "older"
+        with self.assertRaises(ValueError):
+            self.preview()
+        self.assertFalse(self.writes)
+
+    def test_deploy_timer_cleanup_failure_keeps_human_label_and_is_resumable(self):
+        self.args.unblock, self.args.evidence = "P-1", "e"
+        meta = self.item["metadata"]
+        meta.update(mtw_result=self.ticket + ":awaiting_deploy", mtw_native_wait="deploy",
+                    mtw_native_deploy_wait='{"count":1}')
+        self.preview()
+
+        def interrupted(*args):
+            reply = self.api(*args)
+            if args[:3] == ("issue", "metadata", "delete"):
+                raise RuntimeError("lost response")
+            return reply
+
+        with self.assertRaises(RuntimeError):
+            ops.manage(self.home, self.args, interrupted)
+        self.assertIn("mtw:need-human", ops.labels(self.item))
+        self.assertNotIn("mtw_native_deploy_wait", meta)
+        self.preview()
+        self.assertEqual(self.call()["result"], "awaiting_dispatch")
+        self.assertEqual(sum(w[1] == "metadata" for w in self.writes), 1)
 
     def test_unblock_halts_if_active_or_evidence_changes(self):
         self.args.unblock, self.args.evidence = "P-1", "e"

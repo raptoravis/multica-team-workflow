@@ -80,7 +80,7 @@ def diagnose(state, data, history, now):
     def warn(key, code):
         alerts.append(dict(target=key, code=code, action=ALERTS[code]))
 
-    for lane, minutes in (("dev", 15), ("qa", 90), ("ci", 60)):
+    for lane, minutes in (("dev", 15), ("qa", 90)):
         rid = state.get("autopilot_id" if lane == "dev" else lane + "_autopilot_id")
         rule = next((r for r in data["rules"]["autopilots"] if r["id"] == rid), {})
         if rule.get("status") != "active":
@@ -90,6 +90,10 @@ def diagnose(state, data, history, now):
         if ((heartbeat and now - time_of(heartbeat) > timedelta(minutes=minutes))
                 or (not heartbeat and rule.get("last_run_status") == "completed")):
             warn(lane, "heartbeat_stale")
+        if lane == "dev":
+            ci_stamp = control.get("mtw_native_ci_heartbeat")
+            if ci_stamp and now - time_of(ci_stamp) > timedelta(minutes=60):
+                warn("ci", "heartbeat_stale")
         if len(runs.get(rid) or []) >= 3 and all(r["status"] == "failed" for r in runs[rid][:3]):
             warn(lane, "repeated_failures")
         health = control.get(prefix + "health") or {}

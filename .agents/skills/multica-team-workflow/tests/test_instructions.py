@@ -100,8 +100,9 @@ class InstructionContracts(unittest.TestCase):
 
         with patch.object(nd, "load_dispatch_config", return_value={"native_scope": "team"}), \
                 patch.object(nd, "DispatcherIO") as boundary:
-            with self.assertRaises(ValueError):
-                nd.main(["--trigger", "MTW_NATIVE_DISPATCH", "other"])
+            with patch("sys.stderr") as stderr:
+                self.assertEqual(nd.main(["--trigger", "MTW_NATIVE_DISPATCH", "other"]), 1)
+                self.assertIn("invalid_trigger_or_scope", str(stderr.write.call_args_list))
             boundary.assert_not_called()
             with patch.object(nd, "NativeDispatcher") as dispatch, patch.object(
                     nd.FeishuNotifier, "from_cache_dir"), patch("builtins.print"):
@@ -146,14 +147,24 @@ class InstructionContracts(unittest.TestCase):
             with self.subTest(text=text), self.assertRaises(ValueError):
                 instructions.render("__IDENTITY__\n" + text, values)
 
-    def test_all_roles_have_the_registration_identity(self):
-        for path in instructions.TEMPLATES.glob("multica-*.tmpl"):
-            content = instructions.template(path.stem)
-            fields = {k: k.lower() for k in instructions.TOKEN.findall(content)}
-            fields.update(NODE="agent", PROJECT="p", WORKSPACE="ws")
-            result = instructions.render(content, fields)
-            self.assertEqual(result.count("节点 `agent`，Workspace `ws`，Project `p`"), 1)
-            self.assertIsNone(instructions.TOKEN.search(result))
+    def test_all_roles_have_registration_identity_and_credential_policy(self):
+        cfg = {"workspace": "ws", "project": "p", "repository": "github.com/a/b",
+               "branch": "dev", "general_enabled": True}
+        bodies = {path.stem: instructions.template(path.stem)
+                  for path in instructions.TEMPLATES.glob("multica-*.tmpl")}
+        bodies["multica-generalbot-reporter"] = instructions.general_instructions(cfg, ROOT, ROOT / "scripts")
+        self.assertEqual(len(bodies), 9)
+        for name, content in bodies.items():
+            with self.subTest(name=name):
+                fields = {k: k.lower() for k in instructions.TOKEN.findall(content)}
+                fields.update(NODE="agent", PROJECT="p", WORKSPACE="ws")
+                result = instructions.render(content, fields)
+                self.assertEqual(result.count("节点 `agent`，Workspace `ws`，Project `p`"), 1)
+                self.assertIsNone(instructions.TOKEN.search(result))
+                self.assertEqual(result.count(instructions.CREDENTIAL_POLICY), 1)
+                for rule in ("禁止枚举或打印环境变量", "禁止直接或间接读取、搜索、复制 MULTICA_TASK_ENV_FILE",
+                             "只可检查 MULTICA_TASK_ID 是否存在", "禁止先打印再脱敏", "不复述、不重放凭据"):
+                    self.assertEqual(result.count(rule), 1)
 
     def test_source_matrix_drives_admission_and_worker_output(self):
         for role in ("dev", "review"):

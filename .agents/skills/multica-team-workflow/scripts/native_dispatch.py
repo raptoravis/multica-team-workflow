@@ -84,7 +84,8 @@ ISSUE_LIST_FIELDS = (
     "id,project_id,identifier,title,description,status,assignee_id,assignee_type,"
     "creator_id,creator_type,blocked_count,created_at,updated_at,labels,metadata"
 )
-STALE_LIMIT_SECONDS = {"dev": 2 * DEV_INTERVAL_MINUTES * 60, "qa": 3600, "ci": 2400}
+STALE_LIMIT_SECONDS = {"dev": 2 * DEV_INTERVAL_MINUTES * 60, "qa": 3600}
+CI_INTERVAL_MINUTES = 20
 ATTEMPT_RE = re.compile(r"^mtw:attempt:([0-9]+)$")
 NON_CODE_CI_FAIL_RE = re.compile(
     r"cancel|timeout|timed out|quota|429|resource_exhausted|rate limit|"
@@ -93,9 +94,9 @@ NON_CODE_CI_FAIL_RE = re.compile(
 )
 QA_SESSION_MARKER_RE = re.compile(r"^MTW_QA_SESSION\s+(\S+)\s+(\S+)\s*$", re.M)
 CI_REPAIR_MARKER_RE = re.compile(r"^MTW_BRANCH_CI\s+(\S+)\s+([0-9a-f]{40})\s+(\S+)\s*$", re.M)
-FEATURE_ID_RE = re.compile(r"(?:功能\s*ID[：:]\s*`?|\[QA Session\]\s+\d{4}-\d{2}-\d{2}\s+)([a-z0-9][a-z0-9._-]{1,80})")
+FEATURE_ID_RE = re.compile(r"(?:功能\s*ID[：:]\s*`?|\[(?:qa|QA Session)\]\s+\d{4}-\d{2}-\d{2}\s+)([a-z0-9][a-z0-9._-]{1,80})")
 REFACTOR_TARGET_RE = re.compile(
-    r"(?:重构目标\s*ID[：:]\s*`?|\[QA Session\]\s+\d{4}-\d{2}-\d{2}\s+refactor:)([a-z0-9][a-z0-9._-]{1,100})"
+    r"(?:重构目标\s*ID[：:]\s*`?|\[(?:qa|QA Session)\]\s+\d{4}-\d{2}-\d{2}\s+refactor:)([a-z0-9][a-z0-9._-]{1,100})"
 )
 QA_BUDGET_LINE = "MTW_NATIVE_QA_BUDGET 3"
 QA_FINDINGS_LINE = "MTW_NATIVE_QA_FINDINGS 1"
@@ -182,6 +183,18 @@ def parse_json_str(value):
         return json.loads(value)
     except ValueError:
         return None
+
+
+def qa_deploy_record(meta, tip, now, run_id=None):
+    """Count distinct QA runs waiting on one branch tip, never time spent on older builds."""
+    old = parse_json_str(meta.get("mtw_native_deploy_wait"))
+    if (not isinstance(old, dict) or old.get("tip") != tip
+            or type(old.get("since")) is not int or not 0 < old["since"] <= now
+            or type(old.get("count")) is not int or old["count"] < 0):
+        old = dict(tip=tip, since=now, count=0)
+    if run_id and run_id != old.get("run_id"):
+        return dict(old, count=old["count"] + 1, run_id=run_id)
+    return old
 
 
 def compact_json(obj):
@@ -748,7 +761,7 @@ class NativeDispatcher:
             raise RuntimeError("Incomplete autopilot list")
         specs = rule_specs(self.config)
         found = {}
-        for lane in ("dev", "qa", "ci"):
+        for lane in ("dev", "qa"):
             spec = specs[lane]
             prefix = spec["prompt"].split(" ", 1)[0] + " "
             matches = [
@@ -2818,7 +2831,7 @@ class NativeDispatcher:
                         ci_origin_key=origin.get("sha") or "",
                         control_issue=self.control_id,
                         dispatcher_agent=self.dispatcher_id,
-                        ci_autopilot_id=origin.get("ci_autopilot_id") or self._autopilots["ci"]["id"],
+                        ci_autopilot_id=origin.get("ci_autopilot_id") or self._autopilots["dev"]["id"],
                     )
                 self._claim_and_assign(item, role, w, target_status="in_review", stage=stage, stage_input=stage_input, extra_claim=extra_claim)
                 continue
@@ -2871,7 +2884,7 @@ class NativeDispatcher:
                         ci_origin_key=origin.get("sha") or "",
                         control_issue=self.control_id,
                         dispatcher_agent=self.dispatcher_id,
-                        ci_autopilot_id=origin.get("ci_autopilot_id") or self._autopilots["ci"]["id"],
+                        ci_autopilot_id=origin.get("ci_autopilot_id") or self._autopilots["dev"]["id"],
                     )
                 self._claim_and_assign(
                     item, "dev", dev_w, target_status="in_progress", stage=None,
@@ -3410,6 +3423,15 @@ class NativeDispatcher:
         self._set_meta(self.control_id, "mtw_native_qa_session", compact_json(rec))
         return False
 
+    def _qa_deploy_runs(self, tip):
+        url = f"repos/{self.repo}/actions/runs?branch={quote(self.branch, safe='')}&head_sha={tip}&per_page=20"
+        response = self._read_github("api", url)
+        runs = response.get("workflow_runs") if isinstance(response, dict) else None
+        if not isinstance(runs, list) or not all(
+                isinstance(r, dict) and isinstance(r.get("name"), str) for r in runs):
+            raise GitHubReadUnavailable("Invalid deployment workflow response")
+        return [r for r in runs if "deploy" in r["name"].lower()]
+
     def _run_qa_lane(self, open_issues):
         creation_clear = self._recover_pending_qa_creation(open_issues)
         pending = parse_json_str(self._control_meta.get("mtw_native_qa_session"))
@@ -3429,6 +3451,8 @@ class NativeDispatcher:
         # Phase 1: handle in-flight / terminal QA sessions (including fallback for unconsumed qa:done)
         unassigned_todo = []
         deploy_waiting = []
+        deploy_tip = None
+        deploy_unavailable = False
         active_qa_count = 0
         for item in qa_items:
             meta = issue_meta(item)
@@ -3439,6 +3463,11 @@ class NativeDispatcher:
             if item.get("assignee_id") and isinstance(claim, dict) and claim.get("ticket") != meta.get("mtw_consumed"):
                 state, run = self._recover_or_wait_claim(item, claim)
                 if state == "active":
+                    preflight = parse_json_str(meta.get("mtw_native_preflight"))
+                    if ("mtw_native_deploy_wait" in meta and isinstance(preflight, dict)
+                            and preflight.get("ticket") == claim.get("ticket") == meta.get("mtw_ticket")
+                            and preflight.get("status") == "ok"):
+                        self._delete_meta(item["id"], "mtw_native_deploy_wait")
                     active_qa_count += 1
                     continue
                 if state != "terminal" or not run:
@@ -3459,23 +3488,32 @@ class NativeDispatcher:
                     record = qa_paths.retry_record(parse_json_str(meta.get("mtw_qa_retry")), result,
                                                    ticket, int(self.io.now().timestamp()))
                     self._complete_handoff(item, ticket=ticket, next_status="todo", unassign=True,
-                                           extra_meta={"mtw_qa_retry": compact_json(record)})
+                                           extra_meta={"mtw_qa_retry": compact_json(record)},
+                                           clear_meta=("mtw_native_deploy_wait",))
                     self.report.setdefault("qa_waits", {}).setdefault(result, []).append(item["id"])
                 elif result == "awaiting_deploy" and meta.get("mtw_native_wait") == "deploy":
                     self.report["unconsumed_handoffs"] += 1
-                    dw = parse_json_str(meta.get("mtw_native_deploy_wait")) or {}
+                    if not deploy_tip and not deploy_unavailable:
+                        try:
+                            deploy_tip = self._gh_branch_tip()
+                        except GitHubReadUnavailable:
+                            deploy_unavailable = True
+                    if deploy_unavailable:
+                        # Keep the ticket unconsumed until its wait can be scoped to a tip.
+                        self._block(item["id"], "github_read_unavailable")
+                        self.report["waiting"] += 1
+                        continue
                     now_ts = int(self.io.now().timestamp())
-                    since = int(dw.get("since") or now_ts)
-                    count = int(dw.get("count") or 0) + (0 if dw.get("run_id") == run["id"] else 1)
+                    dw = qa_deploy_record(meta, deploy_tip, now_ts, run["id"])
                     decision = qa_deploy_action(
                         available=True,
                         matched=False,
                         deploy_state="in_progress",
-                        wait_count=count,
-                        elapsed_seconds=now_ts - since,
+                        wait_count=dw["count"],
+                        elapsed_seconds=now_ts - dw["since"],
                     )
                     if decision == "awaiting_deploy":
-                        new_dw = compact_json(dict(since=since, count=count, run_id=run["id"]))
+                        new_dw = compact_json(dw)
                         self._complete_handoff(
                             item,
                             ticket=ticket,
@@ -3487,6 +3525,8 @@ class NativeDispatcher:
                         self._escalate_human(item, "qa_deploy_wait_exceeded", ticket=ticket, consume=True)
                 elif result == "human":
                     self.report["unconsumed_handoffs"] += 1
+                    if "mtw_native_deploy_wait" in meta:
+                        self._delete_meta(item["id"], "mtw_native_deploy_wait")
                     self._escalate_human(item, "qa_reported_human", ticket=ticket, consume=True)
                 else:
                     if result == "quota":
@@ -3522,22 +3562,30 @@ class NativeDispatcher:
         # Phase 2: resume awaiting_deploy QA sessions if deploy workflow settled
         deploy_running = False
         if deploy_waiting:
-            tip = self._gh_branch_tip()
-            runs_resp = self.io.gh("api", f"repos/{self.repo}/actions/runs?branch={quote(self.branch, safe='')}&head_sha={tip}&per_page=20")
-            wf_runs = (runs_resp.get("workflow_runs") or []) if isinstance(runs_resp, dict) else []
-            deploy_runs = [r for r in wf_runs if "deploy" in (r.get("name") or "").lower()]
-            if any(r.get("status") != "completed" for r in deploy_runs):
+            if not deploy_unavailable:
+                try:
+                    deploy_tip = deploy_tip or self._gh_branch_tip()
+                    deploy_runs = self._qa_deploy_runs(deploy_tip)
+                except GitHubReadUnavailable:
+                    deploy_unavailable = True
+            if deploy_unavailable:
+                for item in deploy_waiting:
+                    self._block(item["id"], "github_read_unavailable")
+                    self.report["waiting"] += 1
+            elif any(r.get("status") != "completed" for r in deploy_runs):
                 deploy_running = True
                 for item in deploy_waiting:
-                    record = parse_json_str(issue_meta(item).get("mtw_native_deploy_wait"))
-                    since = record.get("since") if isinstance(record, dict) else None
-                    if type(since) is int and self.io.now().timestamp() - since >= POLICY["qa_deploy_wait_seconds"]:
+                    now_ts = int(self.io.now().timestamp())
+                    meta = issue_meta(item)
+                    record = qa_deploy_record(meta, deploy_tip, now_ts)
+                    if record != parse_json_str(meta.get("mtw_native_deploy_wait")):
+                        self._set_meta(item["id"], "mtw_native_deploy_wait", compact_json(record))
+                    if now_ts - record["since"] >= POLICY["qa_deploy_wait_seconds"]:
                         self._escalate_human(item, "qa_deploy_wait_exceeded")
                     else:
                         self.report["waiting"] += 1
             elif any(r.get("conclusion") in ("failure", "cancelled", "timed_out") for r in deploy_runs):
                 for item in deploy_waiting:
-                    self._delete_meta(item["id"], "mtw_native_wait")
                     self._escalate_human(item, "deploy_workflow_failed")
             else:
                 for item in deploy_waiting:
@@ -3578,7 +3626,7 @@ class NativeDispatcher:
             active_qa_count += 1
 
         # Phase 4: create new QA sessions up to remaining QA capacity & write budget
-        if not creation_clear or deploy_running:
+        if not creation_clear or deploy_running or deploy_unavailable:
             return
         open_findings = sum(
             1 for i in open_issues
@@ -3613,7 +3661,7 @@ class NativeDispatcher:
             if refactor_w:
                 qa_w = refactor_w
                 target = self._select_next_refactor_target(tip, all_issues)
-                title = f"mtw:[QA Session] {today} refactor:{target['target_id']}"
+                title = multica_api.issue_title(f"{today} refactor:{target['target_id']}", "qa")
                 desc = self._build_refactor_session_description(nonce, tip, target)
             else:
                 target = self._select_next_qa_target(tip, all_issues)
@@ -3621,7 +3669,7 @@ class NativeDispatcher:
                     break
                 qa_w = target["worker"]
                 fid = target["feature"]["id"].strip()
-                title = f"mtw:[QA Session] {today} {fid}"
+                title = multica_api.issue_title(f"{today} {fid}", "qa")
                 if target["path"]:
                     title += " / " + target["path"]["id"]
                 desc = self._build_qa_session_description(nonce, tip, target)
@@ -3705,8 +3753,8 @@ class NativeDispatcher:
                 sha=rec["sha"],
                 event="push",
                 nonce=rec["nonce"],
-                ci_autopilot_id=self._autopilots["ci"]["id"],
-                dispatch_run_id=self.task_id or "recovery",
+                ci_autopilot_id=rec.get("ci_autopilot_id") or self._autopilots["dev"]["id"],
+                dispatch_run_id=rec.get("dispatch_run_id") or self.task_id or "recovery",
                 failures=rec.get("failures") or [],
             )
             self._set_meta(iid, "mtw_ci_origin", compact_json(origin_meta))
@@ -3718,40 +3766,35 @@ class NativeDispatcher:
         self._note("recovered_ci_intake", issue=iid, sha=rec["sha"])
         return True
 
-    def _run_ci_lane(self):
-        dev_ap = self._autopilots.get("dev")
-        if not dev_ap or dev_ap.get("status") != "active":
-            self.report["exit_reason"] = "dev_autopilot_not_active"
+    def _check_branch_ci(self):
+        """Run at most once per :05/:25/:45 slot, including manual Dev wakeups."""
+        now = self.io.now()
+        last = parse_iso(self._control_meta.get("mtw_native_ci_heartbeat"))
+        slot = now.replace(second=0, microsecond=0) - timedelta(minutes=(now.minute - 5) % CI_INTERVAL_MINUTES)
+        pending = self._control_meta.get("mtw_native_ci_intake")
+        if self._maintenance == "handoff-only" or (not pending and last and slot <= last <= now):
             return
-        tip = self._gh_branch_tip()
-        self.report["branch"] = self.branch
-        self.report["head_sha"] = tip
-        self.report["failed_runs"] = []
-        self.report["deduped"] = 0
-        self.report["waiting_reason"] = None
-
-        runs, complete = branch_push_runs(self.io.gh, self.repo, self.branch, tip)
-        if not complete:
-            self.report["waiting_reason"] = "incomplete_ci_snapshot"
+        ci = self.report["ci"] = dict(branch=self.branch, failed_runs=[], deduped=0, waiting_reason=None,
+                                      utc=format_utc(now), autopilot_id=self._autopilots["dev"]["id"])
+        if pending and not self._recover_pending_ci_intake(self._list_issues(include_closed=True)):
+            ci["waiting_reason"] = "pending_ci_intake_recovery"
+            return
+        try:
+            tip = self._gh_branch_tip()
+            ci["head_sha"] = tip
+            runs, complete = branch_push_runs(self.io.gh, self.repo, self.branch, tip)
+            if not complete:
+                ci["waiting_reason"] = "incomplete_ci_snapshot"
+                return
+            failing = branch_ci_failures(self.config, tip, runs, complete=True)
+        except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired):
+            ci["waiting_reason"] = "github_read_unavailable"
+            return
+        ci["failed_runs"] = [r["id"] for r in failing]
+        if not failing:
             return
 
-        failing = branch_ci_failures(self.config, tip, runs, complete=True)
-        self.report["failed_runs"] = [r["id"] for r in failing]
-        if not failing and not self._control_meta.get("mtw_native_ci_intake"):
-            # Fast path: no failures and no pending intake — skip pool & issue scan!
-            return
-
-        # Full inspection only when failures exist or recovering intake
-        self._inspect_pools()
         all_issues = self._list_issues(include_closed=True)
-        self.report["scanned"] = len(all_issues)
-        had_pending_intake = bool(self._control_meta.get("mtw_native_ci_intake"))
-        if not self._recover_pending_ci_intake(all_issues):
-            self.report["waiting_reason"] = "pending_ci_intake_recovery"
-            return
-        if had_pending_intake:
-            # Refresh issue list after recovery completed a partial CI issue
-            all_issues = self._list_issues(include_closed=True)
         # Dedupe by scope + branch + tip SHA
         for item in all_issues:
             origin = parse_json_str(issue_meta(item).get("mtw_ci_origin"))
@@ -3761,20 +3804,21 @@ class NativeDispatcher:
                 and origin.get("branch") == self.branch
                 and origin.get("sha") == tip
             ):
-                self.report["deduped"] += 1
+                ci["deduped"] += 1
                 return
-
-        if not failing or self._maintenance == "handoff-only":
-            return
 
         # Filter to code failures via gh run view
         code_failures = []
         for r in failing:
-            view = self.io.gh(
-                "run", "view", str(r["id"]),
-                "--repo", self.repo,
-                "--json", "databaseId,event,headBranch,headSha,attempt,status,conclusion,jobs",
-            )
+            try:
+                view = self._read_github(
+                    "run", "view", str(r["id"]),
+                    "--repo", self.repo,
+                    "--json", "databaseId,event,headBranch,headSha,attempt,status,conclusion,jobs",
+                )
+            except GitHubReadUnavailable:
+                ci["waiting_reason"] = "github_read_unavailable"
+                return
             jobs = view.get("jobs") or []
             failed_jobs = [j for j in jobs if j.get("conclusion") == "failure"]
             if not failed_jobs:
@@ -3803,7 +3847,7 @@ class NativeDispatcher:
         dev_w = self._select_worker("dev", predicate=ci_dev_ok)
         if not dev_w:
             self._check_role_pool_alert("dev")
-            self.report["waiting_reason"] = "no_available_ci_workers"
+            ci["waiting_reason"] = "no_available_ci_workers"
             self.report["waiting"] += 1
             return
 
@@ -3813,7 +3857,8 @@ class NativeDispatcher:
             dict(workflow_id=r["workflow_id"], run_id=r["id"], attempt=r["run_attempt"], job_id=j.get("databaseId") or 1)
             for r, j in code_failures
         ]
-        intake_rec = dict(nonce=nonce, since=now_ts, sha=tip, failures=failures_meta, issue_id=None)
+        intake_rec = dict(nonce=nonce, since=now_ts, sha=tip, failures=failures_meta, issue_id=None,
+                          ci_autopilot_id=ci["autopilot_id"], dispatch_run_id=self.task_id or "manual")
         self._set_meta(self.control_id, "mtw_native_ci_intake", compact_json(intake_rec))
         if self.dry_run:
             self._note("dry_create_ci_repair", sha=tip, dev=dev_w["name"])
@@ -3826,7 +3871,7 @@ class NativeDispatcher:
             sha=tip,
             event="push",
             nonce=nonce,
-            ci_autopilot_id=self._autopilots["ci"]["id"],
+            ci_autopilot_id=self._autopilots["dev"]["id"],
             dispatch_run_id=self.task_id or "manual",
             failures=failures_meta,
         )
@@ -3843,7 +3888,7 @@ class NativeDispatcher:
             "issue", "create",
             "--project", self.project,
             "--status", "todo",
-            "--title", f"mtw:[CI Repair] {self.branch} {tip[:12]}",
+            "--title", multica_api.issue_title(f"{self.branch} {tip[:12]}", "ci"),
             "--description-stdin",
             "--pr-auto-complete", "off",
             stdin=desc,
@@ -3856,19 +3901,8 @@ class NativeDispatcher:
         self._add_label(iid, "mtw:attempt:0")
         self._add_label(iid, CI_REPAIR_LABEL)
         self._delete_meta(self.control_id, "mtw_native_ci_intake")
-        fresh = self._get_issue(iid)
-        self._claim_and_assign(
-            fresh,
-            "dev",
-            dev_w,
-            target_status="in_progress",
-            extra_claim=dict(
-                ci_origin_key=tip,
-                control_issue=self.control_id,
-                dispatcher_agent=self.dispatcher_id,
-                ci_autopilot_id=self._autopilots["ci"]["id"],
-            ),
-        )
+        # The ordinary Dev queue owns all assignments, including recovered CI issues.
+        ci["created_issue"] = iid
 
     # ------------------------------------------------------------------
     # Health / heartbeat & entry point
@@ -3893,16 +3927,11 @@ class NativeDispatcher:
             preflight_blocked=self.report["preflight_blocked"],
             unconsumed_handoffs=self.report["unconsumed_handoffs"],
         )
-        if self.mode == "ci":
-            health.update(
-                branch=self.report.get("branch", self.branch),
-                head_sha=self.report.get("head_sha", "unknown"),
-                failed_runs=self.report.get("failed_runs", []),
-                deduped=self.report.get("deduped", 0),
-                waiting_reason=self.report.get("waiting_reason"),
-            )
-            h_key, hb_key = "mtw_native_ci_health", "mtw_native_ci_heartbeat"
-        elif self.mode == "qa":
+        if "ci" in self.report:
+            ci = self.report["ci"]
+            self._set_meta(self.control_id, "mtw_native_ci_health", compact_json(ci), count_budget=False)
+            self._set_meta(self.control_id, "mtw_native_ci_heartbeat", ci["utc"], count_budget=False)
+        if self.mode == "qa":
             health["qa_waits"] = {k: len(v) for k, v in self.report.get("qa_waits", {}).items()}
             gaps = self.report.get("qa_gaps", {})
             health.update(qa_gap_count=len(gaps), qa_gaps=dict(list(gaps.items())[:10]))
@@ -3957,16 +3986,15 @@ class NativeDispatcher:
                 return self.report
 
             try:
-                if self.mode == "ci":
-                    self._run_ci_lane()
-                else:
-                    self._inspect_pools()
-                    open_issues = self._list_issues(include_closed=False)
-                    if self.mode == "dev":
-                        self._retry_interventions(open_issues)
-                        self._run_dev_lane(open_issues)
-                    elif self.mode == "qa":
-                        self._run_qa_lane(open_issues)
+                self._inspect_pools()
+                if self.mode == "dev":
+                    self._check_branch_ci()
+                open_issues = self._list_issues(include_closed=False)
+                if self.mode == "dev":
+                    self._retry_interventions(open_issues)
+                    self._run_dev_lane(open_issues)
+                elif self.mode == "qa":
+                    self._run_qa_lane(open_issues)
             except WriteBudgetExhausted as exc:
                 self.report["exit_reason"] = "write_budget_reached"
                 self._note("write_budget_reached", detail=str(exc))
@@ -3993,6 +4021,71 @@ def load_dispatch_config(args):
     return data
 
 
+def _failure_reason(exc):
+    """Only emit fixed phrases. CLI errors may contain credentials or issue text."""
+    if isinstance(exc, subprocess.TimeoutExpired):
+        return "command_timeout"
+    if isinstance(exc, json.JSONDecodeError):
+        return "invalid_json"
+    if isinstance(exc, FileNotFoundError):
+        return "missing_file_or_executable"
+    if isinstance(exc, PermissionError):
+        return "permission_denied"
+    message = str(exc).lower()
+    for fragment, code in (
+        ("incomplete or inconsistent native execution history after", "history_changed_after_3_retries"),
+        ("native execution history", "invalid_run_history"),
+        ("incomplete autopilot list", "incomplete_autopilot_list"),
+        ("identity mismatch", "identity_mismatch"),
+        ("ownership metadata mismatch", "ownership_mismatch"),
+        ("read-back mismatch", "write_not_confirmed"),
+        ("mismatched dispatch scope", "invalid_trigger_or_scope"),
+        ("incomplete dispatch config", "incomplete_config"),
+        ("tls handshake timeout", "tls_handshake_timeout"),
+        ("timed out", "timeout"),
+        ("rate limit", "rate_limited"),
+        ("unauthorized", "unauthorized"),
+        ("permission denied", "permission_denied"),
+        ("connection reset", "connection_reset"),
+        ("github read failed", "github_read_failed"),
+    ):
+        if fragment in message:
+            return code
+    return "unclassified"
+
+
+def _report_failure(args, exc):
+    # Use code locations from this release, never a raw traceback or command.
+    folder = Path(__file__).parent
+    stage = "dispatch"
+    frame = exc.__traceback__
+    while frame:
+        code = frame.tb_frame.f_code
+        source = Path(code.co_filename)
+        if source.parent == folder and source.stem in {"native_dispatch", "native_autopilots", "multica_api", "dispatch_runtime"}:
+            stage = f"{source.stem}.{code.co_name}:{frame.tb_lineno}"
+        frame = frame.tb_next
+    task = args.task_id or os.environ.get("MULTICA_TASK_ID", "")
+    if not re.fullmatch(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", task):
+        task = "unknown"
+    mode = args.mode if args.mode in DISPATCH_TRIGGERS else "unknown"
+    line = (f"MTW_DISPATCH_ERROR utc={format_utc(datetime.now(timezone.utc))} mode={mode} task={task} "
+            f"exit=1 stage={stage} type={type(exc).__name__} reason={_failure_reason(exc)}")
+    if not args.dry_run and mode != "audit":
+        try:
+            from runtime_bundle import installed_home
+            home = installed_home(__file__)
+            if home:
+                path = home / "dispatcher.log"
+                if path.is_symlink() or path.resolve() != path or (path.exists() and not path.is_file()):
+                    raise ValueError("Unsafe log path")
+                with path.open("a", encoding="utf-8") as stream:
+                    stream.write(line + "\n")
+        except (OSError, ValueError, RuntimeError):
+            line += " log=unavailable"
+    print(line, file=sys.stderr)
+
+
 def main(argv=None):
     if sys.platform == "win32":
         os.environ.setdefault("GODEBUG", "tlsmlkem=0")
@@ -4006,6 +4099,14 @@ def main(argv=None):
     parser.add_argument("--dry-run", action="store_true", help="Compute decisions without performing writes.")
     parser.add_argument("--feishu-config", help="Optional path to local feishu-notify.json (auto-discovered beside --config-file when omitted).")
     args = parser.parse_args(argv)
+    try:
+        return _run_dispatch(args)
+    except Exception as exc:
+        _report_failure(args, exc)
+        return 1
+
+
+def _run_dispatch(args):
     config = load_dispatch_config(args)
     if args.trigger:
         args.mode = dispatch_mode(*args.trigger, config["native_scope"])
@@ -4024,7 +4125,7 @@ def main(argv=None):
         )
     except Exception as exc:
         notifier = None
-        notifier_error = str(exc)
+        notifier_error = _failure_reason(exc)
     dispatcher = NativeDispatcher(config, mode=args.mode, io=io, task_id=args.task_id, dry_run=args.dry_run, notifier=notifier)
     if Path(__file__).resolve().parents[2].name == "releases":
         from runtime_bundle import installed_home

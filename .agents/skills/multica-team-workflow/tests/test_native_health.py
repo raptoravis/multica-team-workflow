@@ -147,18 +147,10 @@ class NativeHealth(unittest.TestCase):
         self.assertEqual(case.agents,agents)
         self.assertEqual(case.issues['control']['metadata'],dict(before,mtw_native_operator_hold='optimization',mtw_native_activation='paused'))
 
-    def test_original_three_rules_still_support_health_before_ci_upgrade(self):
+    def test_retired_ci_does_not_require_a_separate_run(self):
         case = self.fixture()
-        state = native_state(case.home)
-        state.pop("ci_autopilot_id")
-        case.autos.pop("ci-ap")
-        case.triggers.pop("ci-ap")
-        from resources import save
-        from multica_api import load
-        save(case.home / "native.json",state)
-        data = load(case.home / "resources.json")
-        data["created"] = [r for r in data["created"] if r["id"] != "ci-ap"]
-        save(case.home / "resources.json",data)
+        case.add_legacy_ci()
+        case.install()
         def api(*a):
             if a[:2] == ("autopilot","runs"):
                 return dict(runs=[],total=0)
@@ -189,9 +181,9 @@ class NativeHealth(unittest.TestCase):
         with patch.object(health,'check_scope'),patch.object(health,'cli',side_effect=api):
             result=health.inspect(case.home,protect=True,apply=True)
         self.assertEqual(result['status'],'paused')
-        self.assertEqual(native_state(case.home)['pause_protection']['paused_here'],['native-ap', 'scan-ap', 'ci-ap'])
+        self.assertEqual(native_state(case.home)['pause_protection']['paused_here'],['native-ap', 'scan-ap'])
         self.assertEqual(native_state(case.home)['activation']['paused_scan_autopilot_id'], 'scan-ap')
-        self.assertEqual(native_state(case.home)['activation']['paused_ci_autopilot_id'], 'ci-ap')
+        self.assertNotIn('paused_ci_autopilot_id', native_state(case.home)['activation'])
         self.assertEqual({x['status'] for x in case.autos.values()},{'paused'})
 
     def test_hold_is_remote_before_first_pause_even_when_response_is_lost(self):
@@ -263,7 +255,7 @@ class NativeHealth(unittest.TestCase):
             health.inspect(case.home, hold=True, apply=True)
             case.install()
             result = health.inspect(case.home, unhold=True, resume=True, apply=True)
-            self.assertEqual(set(result["resumed_here"]), {"native-ap", "scan-ap", "ci-ap"})
+            self.assertEqual(set(result["resumed_here"]), {"native-ap", "scan-ap"})
             self.assertEqual(case.autos["qa-ap"]["status"], "paused")
             self.assertEqual(result["lanes"]["qa"]["status"], "paused")
             self.assertEqual(result["status"], "degraded")

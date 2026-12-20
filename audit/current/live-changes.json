@@ -1,8 +1,8 @@
 {
   "README.md": {
     "selected_sha256": null,
-    "live_sha256": "9651b99f1a5844b851f453fa44775da2c629fbf828e0251d46c925baa2ff90fc",
-    "reason": "Operator documentation was restored after the installation experiment."
+    "live_sha256": "ecd711ebd0e206a81a5182794e47b24da852bd070b61364e3a3db97c6cfe2bc2",
+    "reason": "Operator documentation covers publisher preflight, the dev E2E gate, catalog deltas, mtw:[kind] issue titles, QA deployment waits and finding snapshot coverage. Document merged Dev dispatch and branch CI polling, recovery and migration. Describe snapshot retries and sanitized failure diagnostics."
   },
   ".agents/skills/multica-team-workflow/templates/multica-qabot-runner.tmpl": {
     "selected_sha256": "9d5e0766314df01abd1bde4db5581d54ef0f71eb7085fb76e1e2ca2702ddc23a",
@@ -11,12 +11,22 @@
   },
   ".agents/skills/multica-team-workflow/templates/multica-testbot-suite.tmpl": {
     "selected_sha256": "3dd77d869487ff5a7bb378da7e69abf366c7a8080375510404074260b4740f9f",
-    "live_sha256": "b52a8b94b90601f8a6528a5e536a5c0480c68ae9662713a3ca9a905113163db8",
-    "reason": "Testbot shares the same finding intake as QA."
+    "live_sha256": "4b14fff33034b09e05b08df5b591de38cfd9f78f2afc69ae3bc8033dacd853f7",
+    "reason": "Testbot requires deployment alignment and successful online checks for dev publication."
   },
   ".agents/skills/multica-team-workflow/templates/finding-intake.tmpl": {
     "selected_sha256": null,
-    "live_sha256": "0cdda60ba341dcfa444121bb77e0eaba362fa42f4d3cfd428cf9a8138840df49",
-    "reason": "Shared instructions for deduplication and serialized issue creation."
+    "live_sha256": "59a02cb2d536f19a5f40ff6dd5af33c9aee5403d74c89b1472fbb1afccde64de",
+    "reason": "Shared instructions for deduplication and serialized issue creation. Document the mtw:[kind] issue title format."
+  },
+  ".agents/skills/multica-team-workflow/templates/multica-issuebot-intake.tmpl": {
+    "selected_sha256": "29dd8e956b1f9c4147065bd849648cda188905f8879734f37b8e097955af9b36",
+    "live_sha256": "9b3271e299401eaf21cf48141696e00d068a63463f2e47507c48adca12c241c5",
+    "reason": "Issuebot creates and verifies mtw:[kind] issue titles."
+  },
+  ".agents/skills/multica-team-workflow/templates/multica-dispatchbot-coordinator.tmpl": {
+    "selected_sha256": "f8824b464ff231a1b017cb6b87b76da5dd83ad93f674350de82bba12322ab4f2",
+    "live_sha256": "1572f7e33ef994b958087c95a207dda99d6316187cb6c91a3640ce9e7ba848eb",
+    "reason": "Preserve the sanitized dispatch diagnostic on nonzero exit in the Multica Run."
   }
 }

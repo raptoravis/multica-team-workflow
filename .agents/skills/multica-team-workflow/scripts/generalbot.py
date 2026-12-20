@@ -119,7 +119,7 @@ def health(state, data, now):
         summary[lane] = [r["status"], status, last]
         if r["status"] == "paused":
             continue
-        limit = {"dev": 15, "ci": 60, "general_quality": 1500, "general_daily": 1500, "general_weekly": 10140}.get(lane, 90)
+        limit = {"dev": 15, "general_quality": 1500, "general_daily": 1500, "general_weekly": 10140}.get(lane, 90)
         if status in ("failed", "timed_out", "canceled", "cancelled"):
             faults.append(spec["title"] + " 最近运行异常")
         elif "filters" in spec:
@@ -201,7 +201,7 @@ def report(state, data, mode, now, issue=None, offset=0):
             counts["新增QA会话"] += new
             counts["已完成QA会话"] += touched and done
             if touched and done:
-                match = re.search(r"\[QA Session\]\s+\d{4}-\d{2}-\d{2}\s+([a-z0-9][a-z0-9._-]{1,80})", row["title"])
+                match = re.search(r"\[(?:qa|QA Session)\]\s+\d{4}-\d{2}-\d{2}\s+([a-z0-9][a-z0-9._-]{1,80})", row["title"])
                 if match and " refactor:" not in row["title"]:
                     features.add(match[1])
         pr = str(meta.get("mtw_pr") or "")

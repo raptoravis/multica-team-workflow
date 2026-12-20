@@ -369,10 +369,16 @@ def init_playwright_agents(worktree_dir, *, engine, playwright_root="", repo_dir
 
 
 if __name__ == "__main__":
+    from publisher_check import require_local
+    from testbot_gate import require_green
     parser = argparse.ArgumentParser(description=publication_paths.__doc__)
     parser.add_argument("--repo", type=Path, required=True)
     parser.add_argument("--base", required=True)
     parser.add_argument("--committed", action="store_true")
     parser.add_argument("--playwright-root", default="")
     parser.add_argument("--playwright-test-dir", default=DEFAULT_TEST_DIR)
-    print(json.dumps(publication_paths(**vars(parser.parse_args()))))
+    args = parser.parse_args()
+    require_local(args.repo)
+    paths = publication_paths(**vars(args))
+    require_green(args.repo, args.base, args.committed)
+    print(json.dumps(paths))

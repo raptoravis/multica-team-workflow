@@ -13,8 +13,8 @@ import time
 import warnings
 
 from multica_api import check_scope, cli, load
-from native_autopilots import TITLES
-from native_contract import (CONTROL_HOLDS, DISPATCH_TRIGGERS, MERGE_SLOT_KEY, WORK_WINDOW_KEY, matches_control,
+from native_autopilots import TITLES, known_titles
+from native_contract import (CONTROL_HOLDS, LEGACY_CI_TRIGGER, DISPATCH_TRIGGERS, MERGE_SLOT_KEY, WORK_WINDOW_KEY, matches_control,
                              scope_digest, work_window_summary)
 from workflow_admin import project_issues, require_admin
 
@@ -161,26 +161,32 @@ def roots(api, scope):
     return [key] if key else []
 
 
+def shared_rule_titles(lane, project):
+    # Retired CI rules keep their original titles and are only used for uninstall.
+    return known_titles(lane, project) if lane == "ci" else {TITLES[lane]}
+
+
 def shared_rule(api, scope, lane):
     """Only a state toggle on an existing, scoped, installer-created rule."""
     require(lane in TITLES, "未知的 MTW 规则")
     result = api("autopilot", "list")
     listing = result["autopilots"]
     require(result.get("total", len(listing)) == len(listing), "自动化清单不完整")
-    matches = [r for r in listing if r["project_id"] == scope["project"] and r["title"] == TITLES[lane]]
+    titles = shared_rule_titles(lane, scope["project"])
+    matches = [r for r in listing if r["project_id"] == scope["project"] and r["title"] in titles]
     require(len(matches) == 1, "未找到唯一的托管规则")
     rid = matches[0]["id"]
     rule = api("autopilot", "get", rid)["autopilot"]
-    marker = DISPATCH_TRIGGERS.get(lane, "MTW_NATIVE_" + lane.upper())
-    expected = dict(id=rid, workspace_id=scope["workspace"], project_id=scope["project"], title=TITLES[lane],
+    marker = LEGACY_CI_TRIGGER if lane == "ci" else DISPATCH_TRIGGERS.get(lane, "MTW_NATIVE_" + lane.upper())
+    expected = dict(id=rid, workspace_id=scope["workspace"], project_id=scope["project"], title=matches[0]["title"],
                     created_by_type="member", created_by_id=scope["owner"], execution_mode="run_only",
                     assignee_type="agent")
     require(all(rule.get(k) == v for k, v in expected.items())
             and rule.get("status") in ("active", "paused") and rule.get("assignee_id")
             and rule.get("description", "").startswith(marker + " " + scope["native"] + " ")
-            and (lane not in DISPATCH_TRIGGERS or rule["assignee_id"] == scope["dispatcher"]),
+            and ((lane != "ci" and lane not in DISPATCH_TRIGGERS) or rule["assignee_id"] == scope["dispatcher"]),
             "自动化身份变化，禁止修改")
-    return dict(id=rid, lane=lane, status=rule["status"], agent=rule["assignee_id"],
+    return dict(id=rid, lane=lane, title=rule["title"], status=rule["status"], agent=rule["assignee_id"],
                 prompt=hashlib.sha256(rule["description"].encode()).hexdigest())
 
 
@@ -307,7 +313,7 @@ def manage(config, action, *, api=cli, apply=False, confirm=None, description=No
     else:
         require(target_user is None and not whole_workflow, "清理范围只能用于 cleanup")
     require(action == "edit" or all(v is None for v in (description, order, lane, status)), "只有 edit 可以修改工作流")
-    require((lane is None and status is None) or (lane in TITLES and status in ("active", "paused")
+    require((lane is None and status is None) or (lane in TITLES and lane != "ci" and status in ("active", "paused")
             and description is None and order is None), "规则状态须单独修改")
     checks = dict(owner_action=action == "revoke", owner_reset=action == "set-password",
                   lane=lane, uninstall=whole_workflow)
@@ -417,7 +423,7 @@ def main(argv=None):
     cleanup = parser.add_mutually_exclusive_group()
     cleanup.add_argument("--target-user", help="仅归档 self 或指定工作区成员 UUID 名下的本项目执行节点")
     cleanup.add_argument("--whole-workflow", action="store_true", help="卸载当前项目的整套共享工作流")
-    parser.add_argument("--rule", choices=sorted(TITLES))
+    parser.add_argument("--rule", choices=sorted(set(TITLES) - {"ci"}))
     parser.add_argument("--rule-status", choices=("active", "paused"))
     parser.add_argument("--order", help="现有状态键的完整顺序，以英文逗号分隔")
     parser.add_argument("--apply", action="store_true")

@@ -141,6 +141,7 @@ def release_hold(home, state, plans, identity, resume, *, extra_resume_ids=(), n
     metadata = identity()
     window_ids, clear_window = _window_resume_ids_and_expired(metadata, now=now)
     wanted = (set(state.get("pause_protection", {}).get("paused_here", [])) | window_ids | set(extra_resume_ids)) if resume else set()
+    wanted.discard(state.get("retired_ci_autopilot_id"))
     if wanted - {plan["id"] for plan in plans.values()}:
         raise ValueError("Held automation identity changed; re-inspect before resuming")
     for plan in plans.values():
@@ -299,8 +300,6 @@ def inspect(home, *, hold=False, protect=False, unhold=False, resume=False, appl
     metadata, dispatch = control_snapshot(state, user["id"], node, scan, test_node, cli)
     runtime_guard = "MTW_NATIVE_DISPATCH_GUARDS 1" in (dispatch.get("instructions") or "").splitlines()
     plans = plan_rules(home, state, state, cli)
-    if not plans["ci"]["id"] and not state.get("ci_autopilot_id"):
-        del plans["ci"]  # Older installations have no CI repair lane.
     if not scan and not plans["scan"]["id"]:
         del plans["scan"]  # Preserve read-only inspection and holds for older installations.
     if "test" in plans and not test_node and not plans["test"]["id"]:

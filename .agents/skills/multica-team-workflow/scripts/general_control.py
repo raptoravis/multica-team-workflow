@@ -98,7 +98,7 @@ def bound_rule(state, api, lane, dispatcher):
 
 
 def recovery_plan(state, api, dispatch, lane, now):
-    require(lane in {"dev", "qa", "ci"} and dispatch["status"] == "idle", "调度节点忙或恢复范围不符")
+    require(lane in {"dev", "qa"} and dispatch["status"] == "idle", "调度节点忙或恢复范围不符")
     require(any(rt["id"] == dispatch["runtime_id"] and rt["status"] == "online"
                 for rt in api("runtime", "list")), "调度 Runtime 离线")
     rule, trigger = bound_rule(state, api, lane, dispatch["id"])
@@ -134,10 +134,14 @@ def unblock_plan(state, api, item, dispatcher, evidence):
     claim = json.loads(meta.get("mtw_native_claim") or "{}")
     parts = parse_ticket(ticket)
     require(parts and ticket == meta.get("mtw_consumed") == claim.get("ticket")
-            and meta.get("mtw_result") == ticket + ":human" and claim.get("run_id")
+            and claim.get("run_id")
             and parts["role"] == claim.get("role") and parts["agent"] == claim.get("agent"),
-            "只接受已消费且明确上报 human 的原票据")
+            "需要已消费且与原 Run 匹配的票据")
     lane = claim["role"]
+    deploy = (lane == "qa" and meta.get("mtw_result") == ticket + ":awaiting_deploy"
+              and meta.get("mtw_native_wait") == "deploy")
+    require(deploy or meta.get("mtw_result") == ticket + ":human",
+            "仅接受原单 human 或已转人工的 QA 部署等待")
     if lane == "qa":
         require(item["creator_type"] == "agent" and item["creator_id"] == dispatcher
                 and "mtw:type:qa-session" in names and (item.get("description") or "").startswith(f"MTW_QA_SESSION {scope} "),
@@ -160,6 +164,10 @@ def unblock_plan(state, api, item, dispatcher, evidence):
     plan = dict(action="unblock", target=item["id"], identifier=item["identifier"], revision=item["revision"],
                 label=flags[0], run=last["id"], lane=lane, status=item["status"], owner=item.get("assignee_id"),
                 ticket=digest(ticket), evidence=evidence)
+    if lane == "qa":
+        plan["awaiting_deploy"] = deploy
+        if "mtw_native_deploy_wait" in meta:
+            plan["deploy_record"] = digest(meta["mtw_native_deploy_wait"])
     if evidence:
         comments = api("issue", "comment", "list", item["id"], "--thread", evidence, "--tail", "0")
         matches = [c for c in comments if c["id"] == evidence and c["issue_id"] == item["id"]]
@@ -216,13 +224,21 @@ def execute(state, api, args, approved, now):
         if field == "status" and current[field] != "todo":
             api("issue", "status", target, "todo", "--no-start")
         elif field == "owner" and current[field]:
-            api("issue", "assign", target, "--unassign", "--no-start")
+            api("issue", "assign", target, "--unassign")
         else:
             continue
         fresh = plan(state, api, args, datetime.now(timezone.utc))
         expected = dict(current, revision=fresh["revision"])
         expected[field] = "todo" if field == "status" else None
         require(fresh == expected, "工单发生变化，保留人工介入标签")
+        current = fresh
+    if "deploy_record" in current:
+        # Reset only the timer. Dispatch still checks the workflow before issuing a fresh ticket.
+        api("issue", "metadata", "delete", target, "--key", "mtw_native_deploy_wait")
+        fresh = plan(state, api, args, datetime.now(timezone.utc))
+        expected = dict(current, revision=fresh["revision"])
+        del expected["deploy_record"]
+        require(fresh == expected, "等待记录变化，保留人工介入标签")
         current = fresh
     require(plan(state, api, args, datetime.now(timezone.utc)) == current, "工单发生变化，保留人工介入标签")
     api("issue", "label", "remove", target, approved["label"])
@@ -270,7 +286,7 @@ def main():
     actions = parser.add_mutually_exclusive_group(required=True)
     for option in ("unblock", "limit", "restore"):
         actions.add_argument("--" + option)
-    actions.add_argument("--recover", choices=("dev", "qa", "ci"))
+    actions.add_argument("--recover", choices=("dev", "qa"))
     parser.add_argument("--slots", type=int)
     parser.add_argument("--minutes", type=int, default=60)
     parser.add_argument("--evidence", help="原单管理员或技术负责人处理记录的根评论 UUID")

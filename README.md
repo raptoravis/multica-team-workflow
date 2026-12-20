@@ -1,5 +1,9 @@
 # Multica 团队工作流
 
+MTW 在 Multica 创建的 Bot、标签、自动化、工作流和共享视图统一以 `mtw:` 开头。只有 Issue 标题用 `mtw:[kind] 标题`，例如 `mtw:[bug] 保存失败`。缺陷、新功能、优化、重构分别用 `bug`、`feature`、`opt`、`refactor`，后两者共用 `mtw:type:optimization` 标签。QA 会话、CI 修复和调度控制单分别用 `qa`、`ci`、`control`。
+
+更新时会为能核实来源的历史工单补齐前缀，包括已关闭的工单。旧优化单缺少重构标记时默认用 `opt`。正在运行的业务单和 QA 会话留到下次更新处理，人工创建的工单保持原题。
+
 [安装技能](.agents/skills/multica-team-workflow/SKILL.md) · [向导](.agents/skills/multica-team-workflow/scripts/wizard.py) · [自动化检查](.github/workflows/contracts.yml)
 
 ## 管理员与更新权限
@@ -259,7 +263,7 @@ python "$scripts/generalbot.py" --state-dir $state --issue BMTX-49
 python "$scripts/general_control.py" --state-dir $state --unblock BMTX-45
 python "$scripts/general_control.py" --state-dir $state --unblock BMTX-45 --evidence "<原单处理记录的根评论 UUID>"
 
-# 恢复。指定 dev、qa 或 ci 中的一条调度规则
+# 恢复时指定 dev 或 qa。目标分支 CI 巡检随 dev 一起恢复。
 python "$scripts/general_control.py" --state-dir $state --recover dev
 
 # 资源调整。将示例节点名替换为效率报告中的准确名称或 ID
@@ -267,7 +271,7 @@ python "$scripts/general_control.py" --state-dir $state --limit "mtw:Dev-alice-h
 python "$scripts/general_control.py" --state-dir $state --restore "mtw:Dev-alice-home-cd"
 ```
 
-- **解阻**只处理本套 QA 会话和开发阶段普通 Bug。原票据须已消费、明确返回 `human`，最近 Run 已完成，工单仍带 `mtw:need-human`，且没有活动 Run、未结依赖、未完成交接或 PR。管理员或技术负责人须在原 Run 结束后于原单记录处理结果。管理员核实前提确已满足后指定该评论。脚本依次设为 Todo、清空负责人，逐步回读，最后移除人工介入标签，等待 Dispatch 签新票。中断时先检查原单，不重跑旧票。
+- **解阻**只处理本套 QA 会话和开发阶段普通 Bug。原票据须已消费并明确返回 `human`，或为 Dispatch 转人工且保留 `mtw_native_wait=deploy` 的 QA `awaiting_deploy` 票据。最近 Run 须已完成，工单仍带 `mtw:need-human`，且没有活动 Run、未结依赖、未完成交接或 PR。管理员或技术负责人须在原 Run 结束后于原单记录处理结果。管理员核实前提确已满足后指定该评论。脚本依次设为 Todo、清空负责人、清除旧 QA 部署计时，逐步回读，最后移除人工介入标签。部署检查仍由 Dispatch 执行。中断时先检查原单，不重跑旧票。
 - **恢复**仅针对仍启用且最近一次定时 Run 失败或超时的原 Dispatch 规则。核对调度节点空闲、Runtime 在线、无在途合并票据，距下一次定时触发超过 75 秒。每个失败 Run 只允许补触发一次。补触发会执行原规则已获授权的正常工作，不能重放旧 Run、解除人工暂停或跳过额度保护。
 - **临时并发**只影响新派单，允许 0 至该节点登记上限，有效期 1 至 1440 分钟，默认 60 分钟。0 表示暂不接新单。规则写入 CONTROL 的 `mtw_general_limit.<节点 UUID>`，Dispatch 在选人和签票前检查。到期或 `--restore` 后恢复登记上限，独立的暂停和冷却仍有效。在途任务继续运行，不会改 Agent 的 `max_concurrent_tasks`。需先更新 Dispatch 至支持 `MTW_NATIVE_GENERAL_CAPACITY 1` 的版本。
 
@@ -296,11 +300,35 @@ python "$scripts/wizard.py" @update
 
 应用后用 `python "$scripts/native_health.py" --state-dir $state` 核对节点对应的规则、最近 Run 和心跳。测试未全绿时，Testbot 的 Run 可以完成但不发布、不更新发布心跳。
 
+### Scanbot 和 Testbot 发布前检查
+
+允许发布的节点在切换版本前和生成文件前运行 `python "$scripts/publisher_check.py" --repo "<登记工作树>"`。它核对登记目录是干净的 detached worktree，并比较该目录实际生效的 Git 作者、提交者与本机全局个人身份。提交前和提交后复查身份，输出不包含姓名或邮箱。Multica 任务启动目录的托管身份仅适用于对应托管 checkout。遇到 `worktree_not_clean` 要先核对当前 Run 和遗留修改，不自动清空工作树或覆盖 Git 配置。
+
+Testbot 先在干净基线上验证受影响的测试，再生成新用例和账本。实际运行的本地 Playwright 抽查也须通过。健康检查的 `active` 只说明调度与心跳状态，具体用例结果仍需查看 Run 报告。
+
+对 `raptoravis/dokiworlds` 的 `dev` 套件，`testbot_gate.py --phase baseline` 还会运行 16 条真实部署 E2E。检查涵盖首屏登录就绪、邮箱登录、游客入口、存档隔离和读取、普通创作、账户访问限制，以及 BMTX-18 要求关闭的高级模式。高级模式须明确返回 `disabled`，已登录用户不能打开工作台或访问会话和技能。不会启动付费生成、真实支付或高级编辑任务。
+
+线上检查前后以及提交、推送前，脚本都核对 `origin/dev`、目标 SHA 和 `dev.aimeng.ai/api/deploy-info`。站点短 SHA 至少 12 位，须能唯一对应目标提交。部署落后、版本变动、报告缺项、失败、跳过或重试均阻止发布。等待下一轮从干净基线重新检查。成功回执的 `online_e2e` 单独记录站点、版本、用例集和通过数。此门禁约束 Testbot 发布测试资产，业务部署仍按目标仓库的 CI 流程执行。
+
+目录基线后如只有同套 Testbot 最新一次发布的白名单测试资产变化，且提交标识、测试账本范围、父提交与变更路径均匹配，目录检查会单列 `delta=test_assets_only`。产品文件变化、账本不符或本地引用过期仍报告落后或无法确认。
+
 更新会保留暂停状态。用 `python "$scripts/work_window.py" --state-dir $state --run-for 3h --resume` 预览恢复范围，核对 `would_resume` 和 `still_paused_manual`。仅在用户明确要求恢复全部托管规则时，把 `--resume` 换成 `--resume-all`，这也包含手动暂停的 QA 和新装的 Testbot。获准后才加 `--apply`。窗口到期停止新派单，已启动任务继续收尾。
 
 ## 运行版本与恢复
 
 向导预览只计算版本路径。安装或更新时，脚本和指令模板按内容生成在状态目录下的 `releases/<版本>/`。新版本先检查语法和导入，再整体发布到本机目录。旧目录保留给运行中的任务。检查 Agent 指令里的脚本路径即可核对使用的版本。直接使用开发目录的旧节点保持原调度和串行检查路径，需分别更新执行节点与管理节点才能使用新功能。
+
+### Dev 派单与目标分支 CI
+
+`mtw:Dispatchbot派发Dev处理工单` 每 5 分钟运行一次。每小时第 05、25、45 分起，首轮可运行的 Dev 派单会检查目标分支最新提交的 GitHub Actions `push` 工作流。同一时段内，手动唤醒和定时派单共用 CONTROL 上的 CI 心跳，错过的时段不补跑。PR 检查仍按原工单跟进。
+
+符合条件的代码失败按分支和提交去重，生成一张 `mtw:[ci]` 工单，进入同一 Dev 队列。Dispatch 检查 Dev、Review 和 Verify 的同机授权。GitHub 读取失败时，普通工单继续流转。可在 CONTROL 的 `mtw_native_ci_health` 查看检查的提交、失败 Run 和等待原因，`mtw_native_ci_heartbeat` 记录上次巡检时间。
+
+升级时保留 Dev 规则 ID，核实并暂停原独立 CI 规则，保留其运行历史。工作窗口恢复和配额恢复都不会重新启用旧规则。暂停 Dev 也会暂停新的 CI 巡检。
+
+运行历史分页期间如果总数变化或出现重复 Run，调度器丢弃本轮快照，从第一页重新读取，首次读取后最多重试 3 次。只重读历史，不重放派单或写入。
+
+已安装的 Dispatch 脚本执行失败时返回退出码 1，并将 `MTW_DISPATCH_ERROR` 写入标准错误和安装目录的 `dispatcher.log`。按 UTC 时间或任务 UUID 定位，查看失败位置、异常类型和原因代码。日志不保存命令参数、工单内容或原始错误文本。只读演练和审计不写本地日志。
 
 ### 自动推进与飞书人工介入
 
@@ -334,6 +362,8 @@ v1 清单和 v2 分文件都保留 `focus`。同一功能有多种前置条件�
 
 ### QA 人工接管后如何恢复
 
+若 QA 返回 `awaiting_deploy`，先检查目标提交的部署流水线。Dispatch 按目标分支 SHA 计时，同一 Run 不重复计数，同一版本连续等待满 90 分钟或第 3 次上报等待时转人工。目标 SHA 变化或旧记录未标注 SHA 时重新计时。当前票据预检通过后清理旧计时。部署失败须先处理发布问题。因旧计时误报时，可按上文受控解阻恢复自动等待，QA 仍须核实测试站版本。
+
 先看原单最新的置顶「QA 阻塞」。处理人应能从前三项直接知道谁来做什么、如何验证结果、满足哪些条件才能重新派测。涉及账号只写账号位，不贴登录凭据。若能力缺口仍在，保留接管标签。
 
 前置条件满足后，在原单记录复验入口和处理结果。确认没有活动 Run、其他阻塞或未完成交接后，设为 `Todo`，清空负责人，最后移除 `mtw:need-human`。保留 `mtw:type:qa-session`、范围和旧票据。下一轮可用的 QA 巡检会在原单签新票，无需手工启动旧 Run。
@@ -342,7 +372,7 @@ v1 清单和 v2 分文件都保留 `focus`。同一功能有多种前置条件�
 
 同一套工作流的两个 Bot 共用 [finding_intake.py](.agents/skills/multica-team-workflow/scripts/finding_intake.py)。更新管理节点和所有 QA 执行节点，等旧 Run 结束后再启用并发提单。新 QA 票据从 Dispatch 获取 `control_issue`。旧节点直接建单、其他套件及人工建单不参与互斥。
 
-每个 Bot 先对同项目全部未结单做语义查重。提交时，脚本在共享的 CONTROL 上登记独立的 `mtw_finding.<随机值>`，仅有自己登记时才复核列表快照。遇到竞争返回 `busy`，快照改变返回 `rescan`，两者都要重新查重。此机制依赖 Multica 原子写入单个元数据键，并能及时读到其他节点已提交的写入。
+每个 Bot 先对同项目全部未结单做语义查重。提交时，脚本在共享的 CONTROL 上登记独立的 `mtw_finding.<随机值>`，仅有自己登记时才复核快照。已查过的工单关闭或在非终态间流转可继续提交。出现未查过的工单、原先已关闭的工单重开，或未结单标题、描述等查重内容变化时返回 `rescan`。为控制 Windows 命令行长度，快照超过 16000 个字符时改用整体摘要，此时关闭工单也会触发复查。遇到竞争返回 `busy`，与 `rescan` 一样都要重新查重。此机制依赖 Multica 原子写入单个元数据键，并能及时读到其他节点已提交的写入。
 
 若创建响应丢失，脚本按描述中的 `MTW_FINDING <随机值>` 回查创建者和工单。结果不明时保留登记，暂停同套新建单。持续 `busy` 时，管理员应核实对应 Agent 的 Run 已结束、没有在途请求，并按标记检查项目工单（含已关闭）。已创建的只恢复原单，确认写入结果后仅清除对应登记键。无法确认时保持阻塞。
 

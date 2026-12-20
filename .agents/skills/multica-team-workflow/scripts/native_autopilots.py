@@ -5,35 +5,47 @@ from pathlib import Path
 import tempfile
 
 from multica_api import load, parallel_reads
-from native_contract import DISPATCH_TRIGGERS, scope_digest
+from native_contract import LEGACY_CI_TRIGGER, DISPATCH_TRIGGERS, scope_digest
 from resources import SCOPE, save
 from setup_workflow import matches_scope
 
 
 DEV_INTERVAL_MINUTES = 5
+HISTORY_RETRIES = 3
 TERMINAL = {"completed", "failed", "skipped", "cancelled", "canceled", "timed_out"}
 
 
 def execution_history(api, rule_id):
-    """Count distinct runs of this rule only. A shifting page boundary requires a retry."""
+    """Restart a read-only snapshot if a new Run shifts page offsets."""
+    for _ in range(1 + HISTORY_RETRIES):
+        rows = _history_snapshot(api, rule_id)
+        if rows is not None:
+            return rows
+    raise ValueError("Incomplete or inconsistent native execution history after 3 retries")
+
+
+def _history_snapshot(api, rule_id):
     rows = []
     seen = set()
     total = None
     while total is None or len(rows) < total:
         page = api("autopilot", "runs", rule_id, "--limit", "100", "--offset", str(len(rows)))
-        if not isinstance(page, dict) or not isinstance(page.get("runs"), list) or type(page.get("total")) is not int:
+        if not isinstance(page, dict) or not isinstance(page.get("runs"), list) or type(page.get("total")) is not int or page["total"] < 0:
             raise ValueError("Incomplete native execution history")
         if total is None:
             total = page["total"]
         batch = page["runs"]
-        if page["total"] != total or len(rows) + len(batch) > total or (not batch and len(rows) < total):
+        if page["total"] != total:
+            return None
+        if len(rows) + len(batch) > total or (not batch and len(rows) < total):
             raise ValueError("Incomplete or inconsistent native execution history")
         for row in batch:
             if (not isinstance(row, dict) or not isinstance(row.get("id"), str) or not row["id"]
                     or row.get("autopilot_id") != rule_id):
                 raise ValueError("Incomplete or mismatched native execution history")
             if row["id"] in seen:
-                raise ValueError("Duplicate native execution history page")
+                # A moving offset may overlap an earlier page even at the same total.
+                return None
             seen.add(row["id"])
             rows.append(row)
     return rows
@@ -74,11 +86,11 @@ GENERAL_RULES = {
 
 TITLES = {
     **{lane: "mtw:Generalbot" + title for lane, (title, _) in GENERAL_RULES.items()},
-    "dev": "mtw:Dispatchbot派发Dev",
+    "dev": "mtw:Dispatchbot派发Dev处理工单",
     "qa": "mtw:Dispatchbot派发QA",
     "scan": "mtw:Scanbot功能扫描",
     "test": "mtw:Testbot生成测试用例",
-    "ci": "mtw:CI失败Dev修复",
+    "ci": "mtw:Dispatchbot派发Dev修复CI失败",
 }
 
 
@@ -89,6 +101,8 @@ def known_titles(lane, project):
     if lane not in ("ci", "test"):
         names.add(title.removeprefix("mtw:"))
     if lane == "dev":
+        names.update(("Dispatchbot派发Dev开发", "mtw-Dispatchbot派发Dev开发", "mtw:Dispatchbot派发Dev开发"))
+        names.update(("Dispatchbot派发Dev", "mtw-Dispatchbot派发Dev", "mtw:Dispatchbot派发Dev"))
         names.update(("派发Devbot自动化", "mtw-派发Devbot自动化", "mtw:派发Devbot自动化"))
         names.update(("Native dispatch " + project, "Dev dispatch " + project))
     elif lane == "qa":
@@ -99,6 +113,7 @@ def known_titles(lane, project):
     elif lane == "test":
         names.update(("mtw-Testbot测试", "mtw:Testbot测试", "mtw-Testbot测试自动化", "mtw:Testbot测试自动化"))
     elif lane == "ci":
+        names.update(("mtw-CI失败Dev修复", "mtw:CI失败Dev修复"))
         names.update(("mtw-CI失败修复自动化", "mtw:CI失败修复自动化"))
     return names
 
@@ -123,8 +138,16 @@ def dispatch_specs(config):
     }
 
 
+def legacy_ci_spec(config):
+    """Only for validating and retiring previously installed CI schedules."""
+    return dict(title=TITLES["ci"], cron="5,25,45 * * * *",
+              legacy_crons=("2,12,22,32,42,52 * * * *",),
+              prompt=LEGACY_CI_TRIGGER + " " + scope_digest(config) +
+                     " Inspect only failed push workflows at the target branch tip. Never intake pull request failures.",
+              state_key="ci_autopilot_id")
+
+
 def rule_specs(config):
-    # Dev and CI share some scheduled minutes and the same serial Dispatch agent.
     # Only the two Dispatch rules confer worker access.
     scan = dict(title=TITLES["scan"], cron="20,50 * * * *",
                 prompt="MTW_NATIVE_SCAN " + scope_digest(config) +
@@ -134,12 +157,7 @@ def rule_specs(config):
                 prompt="MTW_NATIVE_TEST " + scope_digest(config) +
                        " Maintain unit, integration, and Playwright E2E test suites (Planner/Generator/Healer) for the target branch, update .mtw/tests/manifest.json, and file verified bugs.",
                 state_key="test_autopilot_id")
-    ci = dict(title=TITLES["ci"], cron="5,25,45 * * * *",
-              legacy_crons=("2,12,22,32,42,52 * * * *",),
-              prompt=DISPATCH_TRIGGERS["ci"] + " " + scope_digest(config) +
-                     " Inspect only failed push workflows at the target branch tip. Never intake pull request failures.",
-              state_key="ci_autopilot_id")
-    specs = dict(dispatch_specs(config), scan=scan, test=test, ci=ci)
+    specs = dict(dispatch_specs(config), scan=scan, test=test)
     if config.get("general_enabled"):
         for lane, (_, cron) in GENERAL_RULES.items():
             if config.get("general_version", 1) < 2 and lane in ("general_quality", "general_commits", "general_release"):
@@ -253,13 +271,16 @@ def plan_rules(home, config, old, api):
     test_agent = next((a.get("agent_id") for a in old.get("agents", []) if a.get("role") == "Testbot"), None)
     general_agent = next((a.get("agent_id") for a in old.get("agents", []) if a.get("role") == "Generalbot"), None)
     plans = {}
-    for lane, spec in rule_specs(config).items():
+    for lane, spec in dict(rule_specs(config), ci=legacy_ci_spec(config)).items():
         names = known_titles(lane, config["project"])
         records = [e for e in ledger.get("created", [])
                    if e["kind"] == "autopilot" and e["name"] in names]
         ids = {e["id"] for e in records}
         if old.get(spec["state_key"]):
             ids.add(old[spec["state_key"]])
+        retired = old.get("retired_ci_autopilot_id") if lane == "ci" else None
+        if retired:
+            ids.add(retired)
         if len(ids) > 1:
             raise ValueError("Multiple recorded native rules; review exact IDs")
         pinned = next(iter(ids), None)
@@ -267,6 +288,8 @@ def plan_rules(home, config, old, api):
         if any(a.get("project_id") == config["project"] and a["id"] != pinned
                and (a.get("title") in names or (a.get("description") or "").startswith(prefix)) for a in listed):
             raise ValueError("A native dispatcher already owns this project; reuse its recorded identity")
+        if lane == "ci" and not pinned:
+            continue
         record = next((e for e in records if e["id"] == pinned), None)
         plans[lane] = dict(spec=spec, id=pinned, record=record, data=None)
 
@@ -305,10 +328,14 @@ def plan_rules(home, config, old, api):
                     and all(ap.get(k) == v for k, v in record["details"].items()))
         # Exact referenced IDs can retain known older display names; they
         # must still match this lane's scope prompt and Dispatcher identity.
-        pinned_identity = old.get(spec["state_key"]) == pinned and ap.get("title") in names and same_target
+        pinned_identity = (old.get(spec["state_key"]) == pinned or (lane == "ci" and old.get("retired_ci_autopilot_id") == pinned)) and ap.get("title") in names and same_target
         if not (desired or recorded or pinned_identity):
             raise ValueError("Native Autopilot identity changed; do not adopt a repurposed rule")
         plan["data"] = data
+    if old.get("retired_ci_autopilot_id"):
+        if plans["ci"]["data"]["autopilot"]["status"] != "paused":
+            raise ValueError("Retired CI automation is active; pause it before continuing")
+        del plans["ci"]
     return plans
 
 
@@ -326,11 +353,25 @@ def revise_record(ledger, prior, name, details):
     save(ledger.path, data)
 
 
-def new_ci_enabled(plans, old):
-    """When upgrading, follow Dev's state before the wizard temporarily paused it."""
-    dev = plans["dev"]
-    return (not dev["data"] or dev["data"]["autopilot"]["status"] == "active"
-            or dev["id"] in old.get("paused_for_update_ids", []) or bool(old.get("paused_for_update")))
+def retire_ci_rule(plan, api):
+    """Preserve execution history. Never resume this rule with Dev or a work window."""
+    rid = plan["id"]
+    expected = plan["data"]["autopilot"]
+
+    def status():
+        current = api("autopilot", "get", rid)["autopilot"]
+        if any(current.get(k) != expected.get(k) for k in (
+            "id", "workspace_id", "project_id", "title", "description", "execution_mode",
+            "assignee_id", "assignee_type", "created_by_type", "created_by_id"
+        )):
+            raise ValueError("CI repair Autopilot identity changed after preview")
+        return current["status"]
+
+    if status() == "active":
+        api("autopilot", "update", rid, "--status", "paused")
+    if status() != "paused" or any(r["status"] not in TERMINAL for r in execution_history(api, rid)):
+        raise ValueError("CI repair Autopilot is still active or has unfinished runs")
+    return rid
 
 
 def install_rules(home, state, old, plans, dispatcher, scanner, ledger, api, *, quota_blocked=False, resume=False,
@@ -351,12 +392,17 @@ def install_rules(home, state, old, plans, dispatcher, scanner, ledger, api, *, 
             if dev_id != plans["dev"]["id"]:
                 raise ValueError("Quota-paused Dev rule identity changed")
             resume_ids.add(dev_id)
-        for lane in ("scan", "test", "ci", *GENERAL_RULES):
+        for lane in ("scan", "test", *GENERAL_RULES):
             paused_id = activation.get(f"paused_{lane}_autopilot_id")
             if paused_id:
                 if lane not in plans or paused_id != plans[lane]["id"]:
                     raise ValueError(f"Quota-paused {lane} rule identity changed")
                 resume_ids.add(paused_id)
+    if "ci" in plans:
+        state["retired_ci_autopilot_id"] = retire_ci_rule(plans["ci"], api)
+        state.pop("ci_autopilot_id", None)
+        plans = {lane: plan for lane, plan in plans.items() if lane != "ci"}
+        save(Path(home) / "native.json", state)
     prepared = []
     for lane, plan in plans.items():
         spec, data = plan["spec"], plan["data"]
@@ -368,8 +414,6 @@ def install_rules(home, state, old, plans, dispatcher, scanner, ledger, api, *, 
                 raise ValueError("Native Autopilot identity changed after preview")
             data = fresh
         initial = data["autopilot"]["status"] if data else None
-        if lane == "ci" and (not data or not data["triggers"]) and not new_ci_enabled(plans, old):
-            initial = "paused"
         assignee = (general_agent if lane in GENERAL_RULES else scanner if lane == "scan"
                     else test_agent if lane == "test" else dispatcher)
         if not assignee:

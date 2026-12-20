@@ -15,28 +15,80 @@ PREFIX = "mtw_finding."
 FIELDS = "id,project_id,identifier,status,status_category,title,description,creator_type,creator_id"
 
 
-def scan(cli, project):
-    """Return the actual review material and a token for exactly that open set."""
+def _digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
+def _snapshot(project, rows):
+    # Terminal rows have already been filtered. Moving between open states
+    # doesn't change the material the agent reviewed.
+    fingerprints = sorted(_digest({k: v for k, v in row.items() if k not in ("status", "status_category")})
+                          for row in rows)
+    token = ".".join(["v2", _digest(project), *fingerprints])
+    # Keep --snapshot within the Windows command line budget on large projects.
+    return token if len(token) <= 16000 else "strict." + _digest(token)
+
+
+def _covered(reviewed, current):
+    if reviewed == current:
+        return True
+    # Only removals are safe. New, reopened or edited issues need review,
+    # even if a different issue closed and the total stayed the same.
+    if not reviewed.startswith("v2.") or not current.startswith("v2."):
+        return False
+    _, project, *before = reviewed.split(".")
+    _, now_project, *after = current.split(".")
+    return project == now_project and set(after).issubset(before)
+
+
+class SnapshotChanged(ValueError):
+    """A moving offset may hide an issue, even when no IDs repeat."""
+
+
+def _scan_once(cli, project):
     rows = {}
     seen = set()
+    total = None
+    paginated = False
     while True:
         page = cli("issue", "list", "--project", project, "--sort", "created_at", "--direction", "asc",
                    "--limit", "100", "--offset", str(len(seen)), "--fields", FIELDS)
         if (not isinstance(page, dict) or type(page.get("has_more")) is not bool
                 or not isinstance(page.get("issues"), list) or (page["has_more"] and not page["issues"])):
             raise ValueError("Incomplete issue list")
+        if not seen:
+            total = page.get("total")
+            paginated = page["has_more"]
+        if (page.get("offset", len(seen)) != len(seen) or page.get("total") != total
+                or (total is not None and (type(total) is not int or total < 0))):
+            raise SnapshotChanged("Issue pagination changed")
         for row in page["issues"]:
             if (not isinstance(row, dict) or row.get("project_id") != project or not row.get("id")
-                    or row["id"] in seen or not row.get("status") or not row.get("title")):
-                raise ValueError("Invalid or repeated issue row")
+                    or not row.get("status") or not row.get("title")):
+                raise ValueError("Invalid issue row")
+            if row["id"] in seen:
+                raise SnapshotChanged("Repeated issue row")
             seen.add(row["id"])
             if row.get("status_category") in ("done", "closed") or row["status"] in ("done", "cancelled"):
                 continue
             rows[row["id"]] = {k: row.get(k) for k in FIELDS.split(",")}
+        if total is not None and (len(seen) > total or page["has_more"] != (len(seen) < total)):
+            raise SnapshotChanged("Incomplete issue inventory")
         if not page["has_more"]:
             break
-    raw = json.dumps([project, rows], sort_keys=True, ensure_ascii=False).encode()
-    return dict(issues=list(rows.values()), snapshot=hashlib.sha256(raw).hexdigest())
+    return dict(issues=list(rows.values()), snapshot=_snapshot(project, rows.values())), paginated
+
+
+def scan(cli, project):
+    """Confirm paginated results before treating missing issues as closed."""
+    result, paginated = _scan_once(cli, project)
+    if paginated:
+        # A removal and an insertion can cancel out in the server's total.
+        confirmed, _ = _scan_once(cli, project)
+        if confirmed["snapshot"] != result["snapshot"]:
+            raise SnapshotChanged("Open issues changed during pagination")
+        return confirmed
+    return result
 
 
 def reservations(cli, project, scope, control):
@@ -48,9 +100,12 @@ def reservations(cli, project, scope, control):
     return {k: v for k, v in meta.items() if k.startswith(PREFIX)}
 
 
-def submit(cli, project, scope, control, agent, snapshot, title, description):
+def submit(cli, project, scope, control, agent, snapshot, title, description, kind="bug"):
     if not all(s.strip() for s in (project, scope, control, agent, snapshot, title, description)):
         raise ValueError("Missing finding input")
+    if kind not in ("bug", "opt", "refactor"):
+        raise ValueError("Invalid finding kind")
+    title = multica_api.issue_title(title, kind)
 
     def pending():
         return reservations(cli, project, scope, control)
@@ -77,7 +132,11 @@ def submit(cli, project, scope, control, agent, snapshot, title, description):
             raise RuntimeError("Missing finding reservation")
         if len(active) != 1:
             return dict(status="busy", keys=sorted(set(active) - {key}))
-        if scan(cli, project)["snapshot"] != snapshot:
+        try:
+            current = scan(cli, project)["snapshot"]
+        except SnapshotChanged:
+            return dict(status="rescan")
+        if not _covered(snapshot, current):
             return dict(status="rescan")
 
         # Never retry create after a lost response. Reconcile by the unique
@@ -92,7 +151,13 @@ def submit(cli, project, scope, control, agent, snapshot, title, description):
                 created_id = result.get("id")
         except (RuntimeError, OSError, subprocess.SubprocessError, ValueError) as exc:
             print(f"Create response unavailable ({type(exc).__name__}), checking {marker}.", file=sys.stderr)
-        matches = [row for row in scan(cli, project)["issues"]
+        # Only the marker must be confirmed now. An unrelated edit between
+        # two full scans must not strand a successful create's reservation.
+        try:
+            inventory, _ = _scan_once(cli, project)
+        except SnapshotChanged:
+            inventory, _ = _scan_once(cli, project)
+        matches = [row for row in inventory["issues"]
                    if marker in (row.get("description") or "").splitlines()]
         if (len(matches) != 1 or matches[0]["creator_type"] != "agent" or matches[0]["creator_id"] != agent
                 or (created_id and matches[0]["id"] != created_id)):
@@ -117,16 +182,20 @@ def main(argv=None):
     actions = parser.add_subparsers(dest="action", required=True)
     actions.add_parser("scan")
     create = actions.add_parser("create")
+    create.add_argument("--kind", choices=("bug", "opt", "refactor"), required=True)
     for flag in ("scope", "control", "agent", "snapshot", "title", "description-file"):
         create.add_argument("--" + flag, required=True)
     args = parser.parse_args(argv)
     multica_api.workspace_id.set(args.workspace)
     multica_api.profile.set(args.profile or None)
     if args.action == "scan":
-        result = scan(multica_api.cli, args.project)
+        try:
+            result = scan(multica_api.cli, args.project)
+        except SnapshotChanged:
+            result = dict(status="rescan")
     else:
         result = submit(multica_api.cli, args.project, args.scope, args.control, args.agent, args.snapshot,
-                        args.title, Path(args.description_file).read_text(encoding="utf-8-sig"))
+                        args.title, Path(args.description_file).read_text(encoding="utf-8-sig"), args.kind)
     print(json.dumps(result, ensure_ascii=False))
     return 0 if result.get("status") in (None, "created") else 2
 

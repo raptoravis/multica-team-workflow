@@ -13,7 +13,7 @@ from engine_switch import switch_target
 from feature_catalog import catalog_needs_bootstrap, catalog_path, legacy_catalog_path, part_patterns, parts_root
 from issue_workspace import installation_root
 from runtime_auth import auth_context_message, saved_auth_context, quota_block_message
-from multica_api import cli, load, parallel_reads
+from multica_api import cli, issue_title, load, parallel_reads
 from native_contract import CONTROL_LABEL, CONTROL_STATUS, DELIVERY_MARKER, ISSUE_BUG_SOURCE_LABEL, PROTOCOL, QA_BUG_SOURCE_LABEL, TEST_BUG_SOURCE_LABEL, scope_digest
 from playwright_agents import (
     DEFAULT_TEST_DIR,
@@ -27,7 +27,7 @@ from native_contract import control_description, matches_control
 from native_contract import CI_MARKER, ci_settings, verify_merge_grant, worker_concurrency_matches
 from native_contract import BRANCH_CI_MARKER, MERGE_SLOT_KEY, MERGE_SLOT_MARKER, branch_ci_grant
 from native_contract import DEFAULT_ISSUE_CONCURRENCY, valid_concurrency
-from native_autopilots import GENERAL_RULES, TERMINAL, execution_history, plan_rules, install_rules, new_ci_enabled
+from native_autopilots import GENERAL_RULES, TERMINAL, execution_history, plan_rules, install_rules
 from issue_workspace import MARKER as ISSUE_WORKSPACE_MARKER
 from naming import chosen_name, local_name, naming_options
 from provision import WORKSPACE_ACCESS, can_invoke, permissions_need_update, register
@@ -613,7 +613,7 @@ def provision_native(team, home, user, *, member, rows=None, runtime_loader=None
             else:
                 print("Hide native control Issue", control, "blocked ->", CONTROL_STATUS)
     elif apply:
-        control_title = "mtw:MTW native dispatch " + scope["project"]
+        control_title = issue_title("MTW native dispatch " + scope["project"], "control")
         ledger.begin("control_issue", control_title, description=description)
         item = cli("issue", "create", "--project", scope["project"], "--status", CONTROL_STATUS,
                    "--title", control_title, "--description-stdin", "--pr-auto-complete", "off", stdin=description)
@@ -703,10 +703,9 @@ def provision_native(team, home, user, *, member, rows=None, runtime_loader=None
     kwargs = dict(owner=user["id"], local_ids={r["id"] for r in all_rows}, renames=renames)
     register(registration, registration["bindings"], False, **kwargs)
     for lane, plan in plans.items():
-        if lane == "ci" and not plan["data"]:
-            active = new_ci_enabled(plans, old)
-            active = active and not old.get("operator_hold") and old.get("activation", {}).get("status") != "quota_blocked"
-            print("Create CI repair Autopilot", "active" if active else "paused")
+        if lane == "ci":
+            print("Retire CI repair Autopilot", plan["id"], "暂停并保留历史，由 Dev 每 20 分钟检查")
+            continue
         if plan["data"] and plan["data"]["autopilot"]["title"] != plan["spec"]["title"]:
             print("Rename Autopilot", plan["id"], plan["data"]["autopilot"]["title"], "→", plan["spec"]["title"])
         assignee_name = (general["agent_name"] if lane in GENERAL_RULES else scan_name if lane == "scan"
@@ -772,7 +771,7 @@ def provision_native(team, home, user, *, member, rows=None, runtime_loader=None
         state["test_playwright_setup"] = test_setup
     if engine == "codex":
         state["auth_context"] = auth_context
-    for key in ("activation", "embedded", "autopilot_id", "qa_autopilot_id", "scan_autopilot_id", "test_autopilot_id", "ci_autopilot_id", "paused_for_update",
+    for key in ("activation", "embedded", "autopilot_id", "qa_autopilot_id", "scan_autopilot_id", "test_autopilot_id", "ci_autopilot_id", "retired_ci_autopilot_id", "paused_for_update",
                 "paused_for_update_ids", "operator_hold", "pause_protection"):
         if key in old:
             state[key] = old[key]
@@ -862,9 +861,10 @@ def provision_native(team, home, user, *, member, rows=None, runtime_loader=None
                 issuebot=ids[issue_name], control_issue=control, dispatch_autopilot=ap_id,
                 issue_concurrency=issue_limit, issue_public_to_workspace=workspace_access,
                 scanbot=ids[scan_name], scan_autopilot=state["scan_autopilot_id"],
-                ci_autopilot=state["ci_autopilot_id"], ci_workers=ci_workers,
+                ci_workers=ci_workers,
                 qa_dispatch_autopilot=state["qa_autopilot_id"], runtime_status=runtime_status,
                 scan_bootstrap=scan_bootstrap)
+    result.pop("ci_autopilot", None)
     if general:
         result["generalbot"] = ids[general["agent_name"]]
         result["general_autopilots"] = {lane: state[lane + "_autopilot_id"] for lane in GENERAL_RULES if lane in plans}

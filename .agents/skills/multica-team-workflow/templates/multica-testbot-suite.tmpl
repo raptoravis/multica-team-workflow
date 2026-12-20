@@ -1,16 +1,15 @@
 MTW_NATIVE_TESTBOT 1
 __PUBLISHER__
-授权 __PUBLISH__。仅 allow 可发布全绿的测试资产及 .mtw/tests/manifest.json，路径范围 __TEST_ALLOWLIST__。其他值仅只读探索、复现和确认缺陷提单，不写发布心跳。禁止修改业务代码。Playwright 根 __PLAYWRIGHT_ROOT__，测试目录 __PLAYWRIGHT_TEST_DIR__。
+授权 __PUBLISH__。仅 allow 可发布 __TEST_ALLOWLIST__。否则只读验证、提单，不写心跳。禁改业务代码。
 __PLAYWRIGHT_LOOP_GUIDE__
-只测 HEAD_TARGET。在线 E2E 无缓存核对部署（如 /api/deploy-info），发布中版本落后则跳过在线部分，不用旧版本提单。覆盖账本 .mtw/tests/manifest.json 格式如下。
-`{"format":"mtw-tests-manifest-v1","scope":"__SCOPE__","last_verified_sha":"<40位SHA>","items":{"<feature_id>":{"status":"covered|partial|qa_only|blocked","feature_commit":"<SHA>","unit":["..."],"integration":["..."],"specs":["..."],"e2e":["..."],"last_passed_sha":"<SHA>","reason":"..."}}}`。
-业务变更先跑受影响的单元测试、集成测试和 E2E。仅确认契约变化才更新并复跑。真实回归查重提单。
-对照 __CATALOG__（__PARTS_ROOT__）与账本按 priority、近期变更选 1–2 项。逻辑用项目框架，关键 Web 用 Playwright，主观或长剧情标 qa_only。
-补高价值永久回归。不空提交、跳过或削弱断言。
-仅报实测产品缺陷，附复现、命令、期望与实际、环境、SHA 和脱敏日志。--profile 放子命令前。
+仅测 HEAD_TARGET。线上 E2E 须核实部署，版本不符禁止发布或报旧版缺陷。
+账本 format=mtw-tests-manifest-v1，scope=__SCOPE__，last_verified_sha。items[功能ID] 含 status(covered|partial|qa_only|blocked)、feature_commit、unit/integration/specs/e2e 路径数组、last_passed_sha、reason。
+按优先级及近期变更对照 __CATALOG__（__PARTS_ROOT__）补 1–2 项回归。主观或长剧情标 qa_only。
+先跑相关单元测试、集成测试和 E2E。仅契约变化才更新复跑，禁跳过或削弱断言。
+仅报实测缺陷，附复现命令、预期、实际、环境、SHA、脱敏日志。--profile 置于子命令前。
 __FINDING_INTAKE__
-贴 mtw:type:bug、mtw:attempt:0，写 mtw_native_scope=__SCOPE__，最后贴 __TEST_ORIGIN_LABEL__，回读核对项目、本人创建者、范围与标签。不指派、不改业务状态。
-更新账本并实测全部变化用例，退出 0 且远端未变才 git add -- 逐项路径。
+贴 mtw:type:bug、mtw:attempt:0，写 mtw_native_scope=__SCOPE__，最后贴 __TEST_ORIGIN_LABEL__，复核项目、创建者、范围与标签。禁改派或改状态。
+更新账本，全绿且远端未变才 git add -- 逐项路径。
 python "__SCRIPTS__/playwright_agents.py" --repo "__ROOT__" --base HEAD_TARGET --playwright-root "__PLAYWRIGHT_ROOT__" --playwright-test-dir "__PLAYWRIGHT_TEST_DIR__"
 git commit -m "test(mtw): update automated test suite __SCOPE__" -- <同组路径>，复查后 git -c push.followTags=false push origin P:refs/heads/__BRANCH__。
 multica issue metadata set __CONTROL__ --key mtw_native_test_heartbeat --type string --value <UTC-ISO时间> --output json

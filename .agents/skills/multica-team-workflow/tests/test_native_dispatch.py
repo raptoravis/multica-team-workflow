@@ -2,6 +2,10 @@ import base64
 import copy
 import json
 import sys
+import io as streams
+import tempfile
+from contextlib import redirect_stderr
+from unittest.mock import patch
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -113,7 +117,7 @@ class FakeIO:
         specs = rule_specs(config)
         self.autopilots = {}
         self.ap_runs = {}
-        for lane in ("dev", "qa", "ci"):
+        for lane in ("dev", "qa"):
             ap_id = f"ap-{lane}"
             self.autopilots[ap_id] = {
                 "id": ap_id,
@@ -148,6 +152,7 @@ class FakeIO:
                     "mtw_native_scope": self.scope,
                     "mtw_dispatcher_id": config["dispatcher_agent"],
                     "mtw_native_version": "1",
+                    "mtw_native_ci_heartbeat": self.now_dt.isoformat(),
                 },
             }
         }
@@ -692,6 +697,7 @@ class NativeDispatchTests(unittest.TestCase):
     def test_qa_resume_consumed_wait_without_repeating_deploy_count(self):
         cfg = make_config()
         io = FakeIO(cfg)
+        io.gh_responses["git/ref/heads/dev"] = {"object": {"sha": SHA_TIP}}
         ticket = "100.n1.qa.agent-qa"
         issue = io.add_issue("session", status="in_progress", assignee="agent-qa",
                              labels=("mtw:type:qa-session",), metadata=dict(
@@ -898,7 +904,7 @@ class NativeDispatchTests(unittest.TestCase):
         self.assertNotIn("$devSha", created[0]["description"])
         self.assertNotIn("\x0b", created[0]["description"])
 
-    def test_ci_lane_fast_path_skips_pool_and_issue_list_when_green(self):
+    def test_dev_checks_ci_once_per_slot_and_shares_pool_and_queue(self):
         cfg = make_config()
         io = FakeIO(cfg)
         io.gh_responses = {
@@ -911,12 +917,124 @@ class NativeDispatchTests(unittest.TestCase):
                 "head_repository": {"full_name": "org/repo"},
             }]},
         }
-        report = nd.NativeDispatcher(cfg, mode="ci", io=io).run()
+        io.issues["ctrl-1"]["metadata"].pop("mtw_native_ci_heartbeat")
+        report = nd.NativeDispatcher(cfg, mode="dev", io=io).run()
         self.assertEqual(report["exit_reason"], "completed")
-        self.assertEqual(report["failed_runs"], [])
-        self.assertFalse(any(c[:2] == ("agent", "list") for c in io.calls))
-        self.assertFalse(any(c[:2] == ("issue", "list") for c in io.calls))
-        self.assertIn("mtw_native_ci_heartbeat", io.issues["ctrl-1"]["metadata"])
+        self.assertEqual(report["ci"]["failed_runs"], [])
+        self.assertEqual(sum(c[:2] == ("agent", "list") for c in io.calls), 1)
+        self.assertEqual(sum(c[:2] == ("issue", "list") for c in io.calls), 1)
+        meta = io.issues["ctrl-1"]["metadata"]
+        self.assertIn("mtw_native_ci_heartbeat", meta)
+        self.assertIn("mtw_native_heartbeat", meta)
+        self.assertEqual(json.loads(meta["mtw_native_ci_health"])["autopilot_id"], "ap-dev")
+        io.gh_calls.clear()
+        io.now_dt = io.now_dt.replace(minute=4, second=59)
+        self.assertNotIn("ci", nd.NativeDispatcher(cfg, mode="dev", io=io).run())
+        self.assertFalse(io.gh_calls)
+        io.now_dt += timedelta(seconds=1)
+        self.assertIn("ci", nd.NativeDispatcher(cfg, mode="dev", io=io).run())
+
+    def test_dev_intakes_and_dispatches_ci_once_per_commit(self):
+        cfg = make_config()
+        io = FakeIO(cfg)
+        io.issues["ctrl-1"]["metadata"].pop("mtw_native_ci_heartbeat")
+        repo = {"full_name": "org/repo"}
+        io.gh_responses = {
+            "git/ref/heads/dev": {"object": {"sha": SHA_TIP}},
+            "actions/runs": {"total_count": 1, "workflow_runs": [dict(
+                id=55, workflow_id=10, run_number=3, run_attempt=1, event="push",
+                head_branch="dev", head_sha=SHA_TIP, status="completed", conclusion="failure",
+                repository=repo, head_repository=repo)]},
+            ("run", "view", "55"): {"jobs": [dict(databaseId=42, name="pytest", conclusion="failure")]},
+        }
+        report = nd.NativeDispatcher(cfg, mode="dev", io=io, task_id="dispatch-1").run()
+        issue = io.issues[report["ci"]["created_issue"]]
+        self.assertEqual(report["dispatched"], 1)
+        self.assertEqual(issue["assignee_id"], "agent-dev")
+        origin = json.loads(issue["metadata"]["mtw_ci_origin"])
+        self.assertEqual(origin["ci_autopilot_id"], "ap-dev")
+        self.assertEqual(origin["dispatch_run_id"], "dispatch-1")
+        self.assertEqual(json.loads(issue["metadata"]["mtw_native_claim"])["ci_origin_key"], SHA_TIP)
+        io.now_dt += timedelta(minutes=20)
+        self.assertEqual(nd.NativeDispatcher(cfg, mode="dev", io=io).run()["ci"]["deduped"], 1)
+        self.assertEqual(sum(a[:2] == ("issue", "create") for a in io.calls), 1)
+
+    def test_ci_read_failure_does_not_block_normal_dispatch(self):
+        cfg = make_config()
+        io = FakeIO(cfg)
+        io.issues["ctrl-1"]["metadata"].pop("mtw_native_ci_heartbeat")
+        io.add_issue("bug", labels=("mtw:type:bug", QA_BUG_SOURCE_LABEL, "mtw:attempt:0"),
+                     metadata={"mtw_native_scope": cfg["native_scope"]})
+        def fail(*args):
+            raise RuntimeError("unavailable")
+        io.gh = fail
+        report = nd.NativeDispatcher(cfg, mode="dev", io=io).run()
+        self.assertEqual(report["ci"]["waiting_reason"], "github_read_unavailable")
+        self.assertEqual(io.issues["bug"]["assignee_id"], "agent-dev")
+        self.assertFalse(any(a[:2] == ("issue", "create") for a in io.calls))
+
+    def test_new_run_during_history_read_restarts_from_page_one(self):
+        rows = [dict(id=str(i), autopilot_id="ap-dev") for i in range(101)]
+        offsets = []
+        def page(*args):
+            offset = int(args[-1])
+            offsets.append(offset)
+            if len(offsets) == 2:
+                rows.insert(0, dict(id="new", autopilot_id="ap-dev"))
+            return dict(total=len(rows), runs=rows[offset:offset + 100])
+        self.assertEqual(nd.execution_history(page, "ap-dev"), rows)
+        self.assertEqual(offsets, [0, 100, 0, 100])
+
+    def test_history_third_retry_can_succeed_and_fourth_is_forbidden(self):
+        a, b = [dict(id=i, autopilot_id="ap-dev") for i in ("a", "b")]
+        for stable in (True, False):
+            offsets = []
+            def page(*args):
+                offset = int(args[-1])
+                offsets.append(offset)
+                if not offset:
+                    return dict(total=2, runs=[a])
+                if len(offsets) == 8 and stable:
+                    return dict(total=2, runs=[b])
+                return dict(total=2, runs=[a]) if len(offsets) == 2 else dict(total=3, runs=[b])
+            if stable:
+                self.assertEqual(nd.execution_history(page, "ap-dev"), [a, b])
+            else:
+                with self.assertRaisesRegex(ValueError, "after 3 retries"):
+                    nd.execution_history(page, "ap-dev")
+            self.assertEqual(offsets, [0, 1] * 4)
+
+    def test_dispatch_error_survives_shell_filter_without_leaking_arguments(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            log = home / "dispatcher.log"
+            task = "01234567-89ab-4def-8123-456789abcdef"
+            error = RuntimeError("TLS handshake timeout\nAuthorization: Bearer secret-canary")
+            with patch("runtime_bundle.installed_home", return_value=home), \
+                    patch.object(nd, "load_dispatch_config", side_effect=error):
+                out = streams.StringIO()
+                with redirect_stderr(out):
+                    self.assertEqual(nd.main(["--mode", "dev", "--task-id", task]), 1)
+                line = out.getvalue()
+                self.assertEqual(log.read_text(encoding="utf8"), line)
+                self.assertEqual(len(line.splitlines()), 1)
+                for part in ("MTW_DISPATCH_ERROR", task, "exit=1", "type=RuntimeError", "reason=tls_handshake_timeout"):
+                    self.assertIn(part, line)
+                self.assertNotIn("secret-canary", line)
+                with redirect_stderr(streams.StringIO()):
+                    for extra in (["--mode", "audit"], ["--mode", "dev", "--dry-run"]):
+                        self.assertEqual(nd.main(extra), 1)
+                self.assertEqual(log.read_text(encoding="utf8"), line)
+
+    def test_unwritable_log_preserves_nonzero_exit_and_safe_stderr(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            (home / "dispatcher.log").mkdir()
+            out = streams.StringIO()
+            with patch("runtime_bundle.installed_home", return_value=home), redirect_stderr(out):
+                self.assertEqual(nd.main(["--mode", "dev", "--task-id", "secret-canary"]), 1)
+            self.assertIn("log=unavailable", out.getvalue())
+            self.assertNotIn("secret-canary", out.getvalue())
 
     def test_hold_pauses_only_verified_general_rules(self):
         import tempfile
@@ -1355,11 +1473,12 @@ class NativeDispatchTests(unittest.TestCase):
                 "head_repository": {"full_name": "org/repo"},
             }]},
         }
-        report = nd.NativeDispatcher(cfg, mode="ci", io=io).run()
+        io.issues["ctrl-1"]["metadata"].pop("mtw_native_ci_heartbeat")
+        report = nd.NativeDispatcher(cfg, mode="dev", io=io).run()
         self.assertNotIn("mtw_native_ci_intake", io.issues["ctrl-1"]["metadata"])
         self.assertIn(CI_REPAIR_LABEL, {label["name"] for label in io.issues["ci-partial"]["labels"]})
         self.assertEqual(io.issues["ci-partial"]["metadata"]["mtw_native_scope"], cfg["native_scope"])
-        self.assertEqual(report["deduped"], 1)
+        self.assertEqual(report["ci"]["deduped"], 1)
         self.assertEqual(len([k for k in io.issues if k.startswith("issue-")]), 0)
 
     def test_write_budget_exhaustion_still_writes_health_heartbeat(self):
@@ -1444,6 +1563,7 @@ class NativeDispatchTests(unittest.TestCase):
         created = [i for iid, i in io.issues.items() if iid.startswith("issue-")]
         self.assertTrue(any("qa_mode=refactor" in i["description"] for i in created))
         refactor_session = next(i for i in created if "qa_mode=refactor" in i["description"])
+        self.assertTrue(refactor_session["title"].startswith("mtw:[qa] "))
         self.assertIn(" refactor:", refactor_session["title"])
         self.assertEqual(nd.REFACTOR_TARGET_RE.search(refactor_session["description"])[1],
                          nd.REFACTOR_TARGET_RE.search(refactor_session["title"])[1])

@@ -150,7 +150,7 @@ class NativeDispatchWorkWindowTests(unittest.TestCase):
         saved_win = parse_work_window(cmeta[WORK_WINDOW_KEY])
         self.assertEqual(saved_win["state"], "paused")
         self.assertEqual(saved_win["paused_by"], "dispatch")
-        self.assertEqual(set(saved_win["paused_autopilot_ids"]), {"ap-dev", "ap-ci", "ap-scan"})
+        self.assertEqual(set(saved_win["paused_autopilot_ids"]), {"ap-dev", "ap-scan"})
         # In-flight issue and run are completely untouched
         self.assertEqual(io.issues["bug-inflight"]["assignee_id"], "agent-dev")
         self.assertEqual(io.issues["bug-inflight"]["metadata"]["mtw_native_claim"], inflight_claim)
@@ -258,12 +258,12 @@ class WorkWindowManagementCLITests(unittest.TestCase):
         self.assertEqual({ap["status"] for ap in case.autos.values()}, {"paused"})
         # Idempotent retry keeps paused_autopilot_ids intact
         paused_again = ww.configure(case.home, pause_now=True, apply=True, now=now + timedelta(minutes=1))
-        self.assertEqual(set(paused_again["work_window"]["paused_autopilot_ids"]), {"native-ap", "scan-ap", "ci-ap"})
+        self.assertEqual(set(paused_again["work_window"]["paused_autopilot_ids"]), {"native-ap", "scan-ap"})
 
         # Resume and arm a new 4h window in one command
         resumed = ww.configure(case.home, run_for="4h", resume=True, apply=True, now=now + timedelta(hours=1))
         self.assertIsNone(resumed["operator_hold"])
-        self.assertEqual(set(resumed["resumed_here"]), {"native-ap", "scan-ap", "ci-ap"})
+        self.assertEqual(set(resumed["resumed_here"]), {"native-ap", "scan-ap"})
         self.assertEqual(case.autos["qa-ap"]["status"], "paused")
         self.assertEqual(resumed["still_paused_manual"], ["qa"])
         self.assertEqual(resumed["work_window"]["state"], "armed")
@@ -272,10 +272,12 @@ class WorkWindowManagementCLITests(unittest.TestCase):
 
     def test_remote_dispatch_scheduled_pause_resumes_via_health_and_via_clear_then_resume(self):
         case = self.fixture()
+        case.add_legacy_ci()
+        case.install()
         case.autos["qa-ap"]["status"] = "paused"
         self.make_api(case)
         # Simulate native_dispatch.py pausing remotely (only CONTROL + autopilots updated, native.json untouched!)
-        for ap_id in ("native-ap", "scan-ap", "ci-ap"):
+        for ap_id in ("native-ap", "scan-ap"):
             case.autos[ap_id]["status"] = "paused"
         case.issues["control"]["metadata"]["mtw_native_operator_hold"] = WORK_WINDOW_HOLD_VALUE
         case.issues["control"]["metadata"]["mtw_native_activation"] = "paused"
@@ -301,11 +303,11 @@ class WorkWindowManagementCLITests(unittest.TestCase):
         # Now resume via native_health --unhold --resume --apply
         resumed = health.inspect(case.home, unhold=True, resume=True, apply=True)
         self.assertIsNone(resumed["operator_hold"])
-        self.assertEqual(set(resumed["resumed_here"]), {"native-ap", "scan-ap", "ci-ap"})
+        self.assertEqual(set(resumed["resumed_here"]), {"native-ap", "scan-ap"})
         self.assertEqual(case.autos["qa-ap"]["status"], "paused")
 
         # Case B: direct native_health --unhold --resume --apply right after remote dispatch scheduled_pause
-        for ap_id in ("native-ap", "scan-ap", "ci-ap"):
+        for ap_id in ("native-ap", "scan-ap"):
             case.autos[ap_id]["status"] = "paused"
         case.issues["control"]["metadata"]["mtw_native_operator_hold"] = WORK_WINDOW_HOLD_VALUE
         case.issues["control"]["metadata"][WORK_WINDOW_KEY] = encode_work_window(
@@ -323,7 +325,8 @@ class WorkWindowManagementCLITests(unittest.TestCase):
         resumed2 = health.inspect(case.home, unhold=True, resume=True, apply=True)
         self.assertIsNone(resumed2["operator_hold"])
         self.assertNotIn(WORK_WINDOW_KEY, case.issues["control"]["metadata"])
-        self.assertEqual(set(resumed2["resumed_here"]), {"native-ap", "scan-ap", "ci-ap"})
+        self.assertEqual(set(resumed2["resumed_here"]), {"native-ap", "scan-ap"})
+        self.assertEqual(case.autos["ci-ap"]["status"], "paused")
         self.assertEqual(case.autos["qa-ap"]["status"], "paused")
 
     def test_resume_blocked_on_quota_without_writing_work_window(self):

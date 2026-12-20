@@ -1,7 +1,7 @@
 """Live authorization for shared MTW configuration, independent of local mode flags."""
 import os
 
-from native_contract import DISPATCH_TRIGGERS
+from native_contract import LEGACY_CI_TRIGGER, DISPATCH_TRIGGERS
 from native_autopilots import known_titles, TITLES
 
 
@@ -26,7 +26,7 @@ def project_rules(api, project):
             or len({r["id"] for r in rules}) != len(rules)):
         raise ValueError("项目自动化清单不完整或重复，无法确认管理员")
     names = set().union(*(known_titles(lane, project) for lane in TITLES))
-    markers = tuple(p + " " for p in (*DISPATCH_TRIGGERS.values(), "MTW_NATIVE_SCAN", "MTW_NATIVE_TEST",
+    markers = tuple(p + " " for p in (*DISPATCH_TRIGGERS.values(), LEGACY_CI_TRIGGER, "MTW_NATIVE_SCAN", "MTW_NATIVE_TEST",
                                       *(f"MTW_NATIVE_{k.upper()}" for k in TITLES if k.startswith("general_"))))
     return [r for r in rules if r.get("project_id") == project
             and (r.get("title") in names or (r.get("description") or "").startswith(markers))]

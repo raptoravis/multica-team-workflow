@@ -89,7 +89,7 @@ def runtime_scripts(home, *, apply, source=SOURCE):
                 [sys.executable, "-I", "-B", "-c",
                  "import sys; sys.path.insert(0,sys.argv[1]); "
                  "import native_dispatch,native_verify,feature_catalog,playwright_agents,"
-                 "dispatch_runtime,check_runtime,dev_checks,model_trial,finding_intake", str(stage / "scripts")],
+                 "dispatch_runtime,check_runtime,dev_checks,model_trial,finding_intake,testbot_gate", str(stage / "scripts")],
                 check=True, timeout=30, capture_output=True,
             )
             try:

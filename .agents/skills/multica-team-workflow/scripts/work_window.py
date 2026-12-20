@@ -117,8 +117,6 @@ def configure(
         raise ValueError("Installed Dispatch does not support scheduled work windows; upgrade this native installation first")
 
     plans = plan_rules(home, state, state, cli)
-    if not plans["ci"]["id"] and not state.get("ci_autopilot_id"):
-        del plans["ci"]
     if not scan and not plans["scan"]["id"]:
         del plans["scan"]
     if "test" in plans and not test_node and not plans["test"]["id"]:
@@ -142,6 +140,9 @@ def configure(
                 raise ValueError("Malformed mtw_native_work_window on CONTROL; clear or replace it first")
 
     paused_here = list(state.get("pause_protection", {}).get("paused_here", []))
+    retired = state.get("retired_ci_autopilot_id")
+    prior_window_ids.discard(retired)
+    paused_here = [pid for pid in paused_here if pid != retired]
     for pid in sorted(prior_window_ids):
         if pid not in paused_here:
             paused_here.append(pid)
