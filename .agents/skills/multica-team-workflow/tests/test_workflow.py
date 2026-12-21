@@ -284,11 +284,12 @@ class Policy(unittest.TestCase):
 
     def test_enqueue_uses_stdin(self):
         with (
-            patch.object(api, "cli", side_effect=[{"id": "iss"}, None, None]) as call,
+            patch.object(api, "cli", side_effect=[dict(issues=[], has_more=False), {"id": "iss"}, None, None]) as call,
             patch.object(api, "labels", return_value={"mtw:attempt:0": "l0", "mtw:type:bug": "lb"}),
         ):
-            api.enqueue("project", False, "bug", "line1\nline2")
-            first = call.call_args_list[0]
+            api.enqueue("project", False, "bug", "line1\nline2", scope="scope")
+            self.assertEqual(call.call_args_list[0].args[:2], ("issue", "list"))
+            first = call.call_args_list[1]
             self.assertIn("--description-stdin", first.args)
             self.assertNotIn("--description", first.args)
             self.assertEqual(first.kwargs["stdin"], "line1\nline2")
@@ -321,7 +322,7 @@ class Policy(unittest.TestCase):
             patch.object(api, "labels", return_value={}),
             patch.object(api, "issues", return_value=[issue()] * 15),
         ):
-            api.enqueue("project", True, "session", "")
+            api.enqueue("project", True, "session", "", scope="scope")
             call.assert_not_called()
 
     def test_registration(self):

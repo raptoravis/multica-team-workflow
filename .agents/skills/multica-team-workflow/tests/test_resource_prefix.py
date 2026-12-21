@@ -27,9 +27,9 @@ class Prefix(unittest.TestCase):
         catalog = {name: name for name in WORKFLOW_LABELS}
         for qa, title in ((True, "[QA Session] today"), (False, "保存失败"), (False, "mtw:保存失败")):
             with patch.object(api, "labels", return_value=catalog), patch.object(api, "issues", return_value=[]), \
-                    patch.object(api, "cli", return_value={"id": "i"}) as cli:
-                api.enqueue("p", qa, title, "details")
-                args = cli.call_args_list[0].args
+                    patch.object(api, "cli", side_effect=[dict(issues=[], has_more=False), {"id": "i"}, None, None]) as cli:
+                api.enqueue("p", qa, title, "details", scope="scope")
+                args = cli.call_args_list[1].args
                 expected = "mtw:[qa] today" if qa else "mtw:[bug] 保存失败"
                 self.assertEqual(args[args.index("--title") + 1], expected)
 

@@ -179,7 +179,8 @@ def issue_title(title, kind):
     return f"mtw:[{kind}] {body}"
 
 
-def enqueue(project, qa, title, description):
+def enqueue(project, qa, title, description, *, scope):
+    from queue_drain import reserve_intake
     catalog = labels()
     kind = "mtw:type:qa-session" if qa else "mtw:type:bug"
     if qa:
@@ -188,20 +189,10 @@ def enqueue(project, qa, title, description):
             return
     required = [kind] if qa else ["mtw:attempt:0", kind]
     ids = [catalog[x] for x in required]
-    item = cli(
-        "issue",
-        "create",
-        "--project",
-        project,
-        "--title",
-        issue_title(title, "qa" if qa else "bug"),
-        "--description-stdin",
-        "--status",
-        "todo",
-        "--pr-auto-complete",
-        "off",
-        stdin=description,
-    )
-    print(item["id"], flush=True)
-    for label in ids:  # Apply the dispatchable type last.
-        cli("issue", "label", "add", item["id"], label)
+    title = issue_title(title, "qa" if qa else "bug")
+    with reserve_intake(cli, project, scope, require_control=False):
+        item = cli("issue", "create", "--project", project, "--title", title, "--description-stdin",
+                   "--status", "todo", "--pr-auto-complete", "off", stdin=description)
+        print(item["id"], flush=True)
+        for label in ids:  # Apply the dispatchable type last.
+            cli("issue", "label", "add", item["id"], label)

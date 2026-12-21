@@ -1,8 +1,8 @@
 {
   "README.md": {
     "selected_sha256": null,
-    "live_sha256": "c81734b96e528b30116cf1d7be4745692959581c977649a9cb64df4f29aef977",
-    "reason": "Document receipt enforcement, orphan recovery, deployment checks, history checkpoints, direct runner integration, compact context and CI shards. Document scoped refresh and its offline benchmark."
+    "live_sha256": "18c1de28b6dbce8bfbd1feeed2593e86aafd45aa8fdfb48296d3d600a40da613",
+    "reason": "Document receipt enforcement, orphan recovery, deployment checks, history checkpoints, direct runner integration, compact context and CI shards. Document scoped refresh and its offline benchmark. Document the drain window, reporting and resume semantics."
   },
   ".agents/skills/multica-team-workflow/templates/multica-qabot-runner.tmpl": {
     "selected_sha256": "9d5e0766314df01abd1bde4db5581d54ef0f71eb7085fb76e1e2ca2702ddc23a",
@@ -21,8 +21,8 @@
   },
   ".agents/skills/multica-team-workflow/templates/multica-issuebot-intake.tmpl": {
     "selected_sha256": "29dd8e956b1f9c4147065bd849648cda188905f8879734f37b8e097955af9b36",
-    "live_sha256": "9b3271e299401eaf21cf48141696e00d068a63463f2e47507c48adca12c241c5",
-    "reason": "Issuebot creates and verifies mtw:[kind] issue titles."
+    "live_sha256": "02de98f2c6ee1a5a8c61778dd0b89a7912687aab36486ab030cdfbbdf7a53a58",
+    "reason": "Issuebot creates and verifies mtw:[kind] issue titles. Use the scoped intake gate during queue drain."
   },
   ".agents/skills/multica-team-workflow/templates/multica-dispatchbot-coordinator.tmpl": {
     "selected_sha256": "f8824b464ff231a1b017cb6b87b76da5dd83ad93f674350de82bba12322ab4f2",

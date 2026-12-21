@@ -168,6 +168,29 @@ class FindingTests(unittest.TestCase):
         title = "保存时白屏" if agent == "qa" else "保存后页面空白"
         return intake.submit(self.server.client(agent), "p", "s", "ctrl", agent, self.token, title, "steps")
 
+    def test_drain_disables_qa_and_test_intake_even_during_a_scan(self):
+        window = json.dumps(dict(mode="drain", state="armed", issue_ids=["old"], timezone="UTC"))
+        self.server.meta["mtw_native_work_window"] = window
+        for agent in ("qa", "test"):
+            with self.assertRaises(intake.queue_drain.IntakeClosed):
+                self.publish(agent)
+        self.assertFalse(any(c[1] == "metadata" for c in self.server.calls))
+        del self.server.meta["mtw_native_work_window"]
+        self.server.meta[intake.queue_drain.CLOSING_KEY] = "closing"
+        for agent in ("qa", "test"):
+            with self.assertRaises(intake.queue_drain.IntakeClosed):
+                self.publish(agent)
+        del self.server.meta[intake.queue_drain.CLOSING_KEY]
+        cli = self.server.client("qa")
+        def switch(*args, **kwargs):
+            if args[:2] == ("issue", "list"):
+                self.server.meta["mtw_native_work_window"] = window
+            return cli(*args, **kwargs)
+        with self.assertRaises(intake.queue_drain.IntakeClosed):
+            intake.submit(switch, "p", "s", "ctrl", "qa", self.token, "title", "steps")
+        self.assertEqual(self.server.create_count, 0)
+        self.assertFalse(any(k.startswith(intake.PREFIX) for k in self.server.meta))
+
     def test_finding_title_is_prefixed_once(self):
         for agent, kind, title in (("qa", "opt", "保存失败"), ("test", "bug", " mtw:保存失败 "),
                                    ("qa", "refactor", "mtw:[refactor] 保存失败"), ("qa", "bug", "mtw-保存失败")):

@@ -772,7 +772,7 @@ class NativeDispatchTests(unittest.TestCase):
         for required in ("git diff --cached BASE --", "只跑相关测试", "禁止全量测试", "全量门禁留给 Verify"):
             self.assertIn(required, text)
 
-    def test_dev_lane_clean_behind_reserves_merge_slot_then_advances_to_stage2_on_merge(self):
+    def _merge_ready(self):
         cfg = make_config()
         io = FakeIO(cfg)
         pub = f"100.n1.verify.agent-verify:909:{SHA_COMMIT}:90.n0.verify.agent-verify:80.n0.review.agent-review:70.n0.dev.agent-dev"
@@ -800,6 +800,25 @@ class NativeDispatchTests(unittest.TestCase):
             },
             ("pr", "checks"): [{"name": "Skill validation", "state": "SUCCESS"}],
         }
+        return cfg, io
+
+    def test_drain_waits_for_authorized_merge_worker_cooldown(self):
+        cfg, io = self._merge_ready()
+        meta = io.issues[cfg["control_issue"]]["metadata"]
+        meta[nd.WORK_WINDOW_KEY] = nd.encode_work_window(dict(
+            state="armed", mode="drain", issue_ids=["bug-ci"], timezone="UTC"))
+        meta["mtw_cooldown.agent-verify"] = json.dumps({"until": io.now().timestamp() + 60})
+        result = nd.NativeDispatcher(cfg, mode="dev", io=io).run()
+        self.assertEqual(result["drain"]["remaining"], ["BUG-CI"])
+        self.assertFalse(result["drain"]["deferred"])
+        self.assertNotIn("mtw_native_operator_hold", meta)
+        io.now_dt += timedelta(seconds=61)
+        result = nd.NativeDispatcher(cfg, mode="dev", io=io).run()
+        self.assertEqual(result["dispatched"], 1)
+        self.assertEqual(json.loads(meta[MERGE_SLOT_KEY])["verify"], "agent-verify")
+
+    def test_dev_lane_clean_behind_reserves_merge_slot_then_advances_to_stage2_on_merge(self):
+        cfg, io = self._merge_ready()
         disp = nd.NativeDispatcher(cfg, mode="dev", io=io)
         disp.write_limit = 5
         self.assertEqual(disp.run()["exit_reason"], "write_budget_reached")
@@ -934,7 +953,7 @@ class NativeDispatchTests(unittest.TestCase):
         io.now_dt += timedelta(seconds=1)
         self.assertIn("ci", nd.NativeDispatcher(cfg, mode="dev", io=io).run())
 
-    def test_dev_intakes_and_dispatches_ci_once_per_commit(self):
+    def _failed_branch_ci(self):
         cfg = make_config()
         io = FakeIO(cfg)
         io.issues["ctrl-1"]["metadata"].pop("mtw_native_ci_heartbeat")
@@ -948,6 +967,29 @@ class NativeDispatchTests(unittest.TestCase):
             ("run", "view", "55"): {"jobs": [dict(databaseId=42, name="pytest", conclusion="failure")]},
         }
         io.ap_runs["ap-dev"][0].update(task_id="dispatch-1", status="running", created_at=io.now().isoformat())
+        return cfg, io
+
+    def test_creation_fence_after_dispatch_intent_releases_qa_and_ci(self):
+        import test_qa_paths
+        for mode, key in (("qa", "mtw_native_qa_session"), ("dev", "mtw_native_ci_intake")):
+            with self.subTest(mode=mode):
+                io = test_qa_paths.catalog([test_qa_paths.path()]) if mode == "qa" else self._failed_branch_ci()[1]
+                meta = io.issues[io.config["control_issue"]]["metadata"]
+                original = io.cli
+
+                def close(*args, **kwargs):
+                    if args[:3] == ("issue", "metadata", "set") and key in args:
+                        meta[nd.queue_drain.CLOSING_KEY] = "closing"
+                    return original(*args, **kwargs)
+
+                with patch.object(io, "cli", side_effect=close):
+                    nd.NativeDispatcher(io.config, mode=mode, io=io).run()
+                self.assertIn(nd.queue_drain.CLOSING_KEY, meta)
+                self.assertNotIn(key, meta)
+                self.assertFalse(any(c[:2] == ("issue", "create") for c in io.calls))
+
+    def test_dev_intakes_and_dispatches_ci_once_per_commit(self):
+        cfg, io = self._failed_branch_ci()
         report = nd.NativeDispatcher(cfg, mode="dev", io=io, task_id="dispatch-1").run()
         issue = io.issues[report["ci"]["created_issue"]]
         self.assertEqual(report["dispatched"], 1)

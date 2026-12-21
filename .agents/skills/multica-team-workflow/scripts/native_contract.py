@@ -83,6 +83,7 @@ BOT_PAUSE_MARKER = "MTW_NATIVE_BOT_PAUSE 1"
 BOT_PAUSE_PREFIX = "mtw_dispatch_pause."
 WORK_WINDOW_KEY = "mtw_native_work_window"
 WORK_WINDOW_MARKER = "MTW_NATIVE_WORK_WINDOW 1"
+DRAIN_MARKER = "MTW_NATIVE_DRAIN 2"
 WORK_WINDOW_HOLD_VALUE = "scheduled_pause"
 FEISHU_NOTIFY_MARKER = "MTW_NATIVE_FEISHU_NOTIFY 1"
 WORK_WINDOW_DEFAULT_TIMEZONE = "Asia/Shanghai"
@@ -771,7 +772,13 @@ def parse_work_window(raw):
     except (ZoneInfoNotFoundError, ValueError, TypeError) as exc:
         raise ValueError(f"Invalid work window timezone: {tz_name!r}") from exc
     pause_at_raw = data.get("pause_at")
-    if state == "armed" or pause_at_raw is not None:
+    if data.get("mode") == "drain":
+        issues = data.get("issue_ids")
+        if (pause_at_raw is not None or not isinstance(issues, list)
+                or any(not isinstance(i, str) or not i.strip() for i in issues)
+                or len(set(issues)) != len(issues)):
+            raise ValueError("Invalid drain snapshot")
+    elif state == "armed" or pause_at_raw is not None:
         if not isinstance(pause_at_raw, str) or not pause_at_raw:
             raise ValueError("Missing or invalid work window pause_at")
         try:
@@ -807,6 +814,8 @@ def work_window_summary(raw, now=None):
         paused_by=data.get("paused_by"),
         paused_autopilot_ids=list(data.get("paused_autopilot_ids") or []),
     )
+    if data.get("mode") == "drain":
+        out["issue_count"] = len(data["issue_ids"])
     if data.get("duration_seconds") is not None:
         out["duration_seconds"] = data["duration_seconds"]
     if data.get("pause_at"):

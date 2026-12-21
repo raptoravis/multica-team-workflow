@@ -26,6 +26,13 @@ def template(name: str) -> str:
     if not re.fullmatch("[a-z-]+", name):
         raise ValueError(f"Invalid template name: {name}")
     content = (TEMPLATES / (name + ".tmpl")).read_text(encoding="utf-8")
+    if name in ("multica-issuebot-intake", "multica-dispatchbot-coordinator",
+                "multica-testbot-suite", "multica-qabot-runner"):
+        content += "\n" + contract.DRAIN_MARKER + "\n"
+    if name == "multica-issuebot-intake":
+        content += "只用指定入口建单。返回 draining 时回复正在处理存量，保留草稿，禁止改用直接建单或重试。\n"
+    if name == "multica-dispatchbot-coordinator":
+        content += "若返回 work_window_paused 且含 drain，汇报总数和 deferred 的每个工单号及原因，明确这些工单未完成。\n"
     if name == "multica-verifybot-gatekeeper":
         content += ("\n每个目标单独保留日志。finalize 缺少有效回执须停止，核实原票据后按 report-failure 报 human。"
                     "仅验收阶段临时网络或服务故障，可安全重试的只读操作先自行复试一次，仍失败用 report-failure 报 retry。"
@@ -34,7 +41,9 @@ def template(name: str) -> str:
         intake = template("finding-intake")
         if name == "multica-qabot-runner":
             intake = intake.replace("__SCOPE__", "__NATIVE_SCOPE__").replace("__CONTROL__", "CLAIM_CONTROL")
-        content = content.replace("__FINDING_INTAKE__", intake.strip())
+        content = content.replace("__FINDING_INTAKE__", intake.strip() +
+            "\n返回 draining 代表按计划停止建单，优先于上述阻塞规则。禁止另行建单、重试或转人工。"
+            "QA 将新发现和证据记在原单，Testbot 记入本轮报告，不误报通过。")
     triggers = {"multica-scanbot-catalog": "MTW_NATIVE_SCAN", "multica-testbot-suite": "MTW_NATIVE_TEST"}
     if name in triggers:
         guard = template("publisher").replace("__TRIGGER__", triggers[name])

@@ -634,7 +634,7 @@ class NativeInstallation(unittest.TestCase):
             self.assertIn(guard, instructions)
         self.assertEqual(instructions, Path(intake["instructions"]).read_text(encoding="utf-8"))
         for text in ("MTW_NATIVE_ISSUEBOT 1", "Multica Chat", "飞书私聊", "飞书群聊", "明确 @", "查重",
-                     "--workspace-id ws issue create --project project --status backlog",
+                     'issue_intake.py" --workspace-id ws --project project --scope', "draining",
                      '--title "mtw:[kind] <稳定标题>"',
                      "--description-stdin", "issue get", "未分配", "不盲目重试", "禁止修改已有单",
                      "mtw_native_scope", "mtw:type:bug", "mtw:type:feature", "mtw:type:optimization",

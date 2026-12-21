@@ -6,6 +6,7 @@ import uuid
 from pathlib import Path
 
 from checks import load_checks
+from native_contract import scope_digest
 from dispatcher import role_of
 from evidence import reviewed_revision, valid_ticket, verification_stage
 from gate import clean, prepare, review_revision, verify, view
@@ -109,6 +110,7 @@ def main():
             True,
             datetime.now().isoformat(timespec="minutes"),
             "按 QA 节点说明执行探索测试并记录覆盖范围。",
+            scope=scope_digest(config),
         )
         return
     if not args.issue:
@@ -143,7 +145,8 @@ def main():
         )
         return
     if role == "qa" and action == "bug" and args.title and args.file:
-        enqueue(config["project"], False, args.title, args.file.read_text(encoding="utf-8-sig"))
+        enqueue(config["project"], False, args.title, args.file.read_text(encoding="utf-8-sig"),
+                scope=scope_digest(config))
         return
     if role == "dev" and action == "review" and args.pr and args.pr > 0:
         pr, remote = str(args.pr), fix_branch(item)

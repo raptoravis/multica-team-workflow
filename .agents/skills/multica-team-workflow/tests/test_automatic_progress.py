@@ -211,6 +211,33 @@ class AutomaticProgress(unittest.TestCase):
         self.assertEqual(len(io.runs["feature"]), 1)
         self.assertEqual(sum(c[:2] == ("issue", "assign") for c in io.calls), 1)
 
+    def test_drain_retries_last_intervention_before_pausing(self):
+        cfg, io, item = fixtures.NativeDispatchTests()._finished_dev()
+        helpers = feishu.NativeDispatchFeishuIntegrationTests()
+        helpers._wire_agent_owners(io)
+        server = feishu.FakeFeishuServer(fail=True)
+        control = io.issues[cfg["control_issue"]]["metadata"]
+        control[nd.WORK_WINDOW_KEY] = nd.encode_work_window(dict(
+            state="armed", mode="drain", timezone="UTC", issue_ids=["feature"]))
+        meta = item["metadata"]
+        meta["mtw_result"] = meta["mtw_ticket"] + ":human"
+
+        def run(mode="dev"):
+            return self.runner(io, mode, notifier=helpers._make_notifier(self.home, server)).run()
+
+        self.assertEqual(run()["notifications"]["failed"], 1)
+        self.assertIn(nd.NOTICE_KEY, meta)
+        self.assertFalse(run("qa")["drain"]["ready"])
+        self.assertNotIn("mtw_native_operator_hold", control)
+        server.fail = False
+        result = run()
+        self.assertEqual(result["notifications"]["sent"], 1)
+        self.assertNotIn(nd.NOTICE_KEY, meta)
+        self.assertEqual(result["exit_reason"], "work_window_paused")
+        self.assertEqual(result["drain"]["deferred"], {"FEATURE": "need_human"})
+        self.assertEqual(len(io.runs["feature"]), 1)
+        self.assertEqual(sum(c[:2] == ("issue", "assign") for c in io.calls), 1)
+
     def test_stale_intervention_is_never_resent(self):
         for change in ("released", "reticketed", "closed"):
             _, io, item = fixtures.NativeDispatchTests()._finished_dev()

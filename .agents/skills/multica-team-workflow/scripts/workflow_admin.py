@@ -57,12 +57,12 @@ def verify_workflow(api, config, ledger, *, resuming=False):
         raise ValueError("工作流归属或绑定项目变化，禁止覆盖或删除")
 
 
-def project_issues(config, api):
+def project_issues(config, api, *, fields="id,project_id,metadata,assignee_id,status"):
     seen = set()
     total = None
     while True:
         page = api("issue", "list", "--project", config["project"], "--include-closed", "--limit", "100", "--offset", str(len(seen)),
-                   "--fields", "id,project_id,metadata,assignee_id,status")
+                   "--fields", fields)
         if total is None:
             total = page.get("total")
         if (page.get("offset", len(seen)) != len(seen) or page.get("total") != total

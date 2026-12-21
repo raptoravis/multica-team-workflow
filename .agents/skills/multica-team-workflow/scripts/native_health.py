@@ -129,6 +129,8 @@ def _window_resume_ids_and_expired(metadata, now=None):
     window = parse_work_window(raw)
     if window["state"] == "paused":
         return set(window.get("paused_autopilot_ids") or []), True
+    if window.get("mode") == "drain":
+        return set(), False
     now_utc = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     pause_dt = datetime.fromisoformat(window["pause_at"].replace("Z", "+00:00")).astimezone(timezone.utc)
     return set(), pause_dt <= now_utc

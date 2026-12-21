@@ -2,15 +2,18 @@
 
 import argparse
 import json
-from contextlib import nullcontext
+import uuid
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from multica_api import check_scope, cli
+import queue_drain
 from native import native_agents, native_state
 from native_autopilots import plan_rules, validate_schedule
 from native_contract import (
+    DRAIN_MARKER,
     WORK_WINDOW_DEFAULT_TIMEZONE,
     WORK_WINDOW_HOLD_VALUE,
     WORK_WINDOW_KEY,
@@ -20,6 +23,7 @@ from native_contract import (
     parse_duration_seconds,
     parse_pause_at,
     parse_work_window,
+    scope_digest,
     work_window_summary,
 )
 from native_health import control_snapshot, health_summary, quota_activation, read_histories, release_hold
@@ -47,11 +51,38 @@ def _validate_timezone(tz_name):
     return tz_name
 
 
+@contextmanager
+def _close_intake(control, identity, previous):
+    """Fence every producer before taking the authoritative snapshot."""
+    key = queue_drain.CLOSING_KEY
+    token = uuid.uuid4().hex
+
+    def verify():
+        live = identity()
+        if (live.get(key) != token or live.get(WORK_WINDOW_KEY) != previous
+                or queue_drain.intake_pending(live)):
+            raise ValueError("Work window changed or issue intake still pending; retry after reconciliation")
+        return live
+
+    if identity().get(WORK_WINDOW_KEY) != previous:
+        raise ValueError("Work window changed before closing intake")
+    try:
+        cli("issue", "metadata", "set", control, "--key", key, "--type", "string", "--value", token)
+        verify()
+        yield verify
+    finally:
+        if identity().get(key) == token:
+            cli("issue", "metadata", "delete", control, "--key", key)
+            if key in identity():
+                raise ValueError("Intake gate removal unconfirmed; inspect CONTROL before retrying")
+
+
 def configure(
     home,
     *,
     run_for=None,
     pause_at=None,
+    drain=False,
     pause_now=False,
     clear=False,
     resume=False,
@@ -65,13 +96,14 @@ def configure(
         for name, enabled in (
             ("run_for", run_for is not None),
             ("pause_at", pause_at is not None),
+            ("drain", drain),
             ("pause_now", pause_now),
             ("clear", clear),
         )
         if enabled
     ]
     if len(actions) > 1:
-        raise ValueError("Specify at most one of --run-for, --pause-at, --pause-now, or --clear")
+        raise ValueError("Specify at most one of --run-for, --pause-at, --drain, --pause-now, or --clear")
     resume = resume or resume_all
     if resume and pause_now:
         raise ValueError("--resume cannot be combined with --pause-now")
@@ -161,6 +193,20 @@ def configure(
             if plan["id"] in resume_candidates:
                 validate_schedule(plan["data"].get("triggers"), plan["spec"])
 
+    def plan_drain(live):
+        rows = queue_drain.inventory(state["project"], cli)
+        prior = queue_drain.current(metadata)
+        if prior and prior["state"] == "armed":
+            record = prior  # Retrying must never expand the original batch.
+        else:
+            record = dict(version=1, state="armed", mode="drain", timezone=tz_name,
+                          armed_at=format_utc(now_utc),
+                          issue_ids=queue_drain.snapshot(rows, scope_digest(state), state["control_issue"]))
+        paused = {lane for lane, plan in plans.items() if plan["data"]["autopilot"]["status"] == "paused"
+                  and not (resume and plan["id"] in resume_candidates)}
+        return record, queue_drain.progress(record, rows, live, state.get("excluded_labels", ["ai-fix"]),
+                                            now_utc, paused_lanes=paused)
+
     planned_record = None
     if action in ("run_for", "pause_at"):
         planned_record = dict(
@@ -190,7 +236,7 @@ def configure(
         )
 
     warnings = []
-    if action in ("run_for", "pause_at") and not resume:
+    if action in ("run_for", "pause_at", "drain") and not resume:
         if summary["operator_hold"] or any(p["data"]["autopilot"]["status"] != "active" for p in plans.values()):
             warnings.append("Managed automations are currently paused or held; pass --resume to resume them now.")
 
@@ -216,6 +262,26 @@ def configure(
     )
     if action == "pause_at":
         result["rolled_to_next_day"] = rolled_to_next_day
+    if drain:
+        creators = set(state["qa"]) | {n["agent_id"] for n in nodes if n.get("role", "Dispatchbot") in (
+            "Dispatchbot", "Issuebot", "Testbot")}
+        agents = {a["id"]: a for a in cli("agent", "list")}
+        outdated = [agents.get(i, {}).get("name", i) for i in sorted(creators)
+                    if DRAIN_MARKER not in (agents.get(i, {}).get("instructions") or "").splitlines()]
+        result["upgrade_required"] = outdated
+        if not apply:
+            planned_record, result["drain"] = plan_drain(metadata)
+            result["planned_work_window"] = work_window_summary(planned_record, now=now_utc)
+        if apply and outdated:
+            raise ValueError("Upgrade drain support before applying: " + ", ".join(outdated))
+        if apply and any(agents[i].get("status") != "idle" for i in creators):
+            raise ValueError("Wait for active issue producers to finish before arming drain")
+    elif current_window and current_window.get("mode") == "drain" and action == "status":
+        window = queue_drain.current(metadata)
+        result["drain"] = queue_drain.saved_report(window, metadata) or queue_drain.progress(
+            window, queue_drain.inventory(state["project"], cli), metadata,
+            state.get("excluded_labels", ["ai-fix"]), now_utc,
+            paused_lanes={lane for lane, status in result["lanes"].items() if status == "paused"})
     if resume:
         result["would_resume"] = [
             lane for lane, plan in plans.items()
@@ -271,13 +337,24 @@ def configure(
         result["lanes"] = {lane: "paused" for lane in plans}
         return result
 
-    if action in ("run_for", "pause_at"):
-        identity()
-        encoded = encode_work_window(planned_record)
-        cli("issue", "metadata", "set", control_id, "--key", WORK_WINDOW_KEY, "--type", "string", "--value", encoded)
-        metadata = identity()
-        if metadata.get(WORK_WINDOW_KEY) != encoded:
-            raise ValueError("Work window write was not confirmed on CONTROL")
+    if action in ("run_for", "pause_at", "drain"):
+        with _close_intake(control_id, identity, current_window_raw) if drain else nullcontext() as verify:
+            if drain:
+                # A Run may have started after the preview. Once fenced, even a
+                # newly started producer must decline creation at its last read.
+                agents = {a["id"]: a for a in cli("agent", "list")}
+                if any(agents.get(i, {}).get("status") != "idle" for i in creators):
+                    raise ValueError("Wait for active issue producers to finish before arming drain")
+                planned_record, result["drain"] = plan_drain(metadata)
+                result["planned_work_window"] = work_window_summary(planned_record, now=now_utc)
+                verify()
+            else:
+                identity()
+            encoded = encode_work_window(planned_record)
+            cli("issue", "metadata", "set", control_id, "--key", WORK_WINDOW_KEY, "--type", "string", "--value", encoded)
+            metadata = identity()
+            if metadata.get(WORK_WINDOW_KEY) != encoded:
+                raise ValueError("Work window write was not confirmed on CONTROL")
         state["work_window"] = planned_record
         if prior_window_ids and not resume:
             state["pause_protection"] = dict(
@@ -307,7 +384,12 @@ def configure(
         return result
 
     if action == "clear":
-        identity()
+        metadata = identity()
+        if queue_drain.CLOSING_KEY in metadata:
+            cli("issue", "metadata", "delete", control_id, "--key", queue_drain.CLOSING_KEY)
+            metadata = identity()
+            if queue_drain.CLOSING_KEY in metadata:
+                raise ValueError("Intake gate removal was not confirmed on CONTROL")
         if WORK_WINDOW_KEY in metadata:
             cli("issue", "metadata", "delete", control_id, "--key", WORK_WINDOW_KEY)
             metadata = identity()
@@ -355,6 +437,7 @@ def configure(
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--state-dir", required=True, help="Selected administrator set's exact cache directory")
+    parser.add_argument("--drain", action="store_true", help="仅处理已创建工单，保留并汇报人工和阻塞单，自动工作完成后暂停")
     parser.add_argument("--run-for", help="Run for a bounded duration then pause new dispatches (e.g. 90m, 2h, 1.5h, 2h30m)")
     parser.add_argument("--pause-at", help="Pause new dispatches at a specific time (e.g. '18:00', '2026-12-19 18:00', or ISO-8601)")
     parser.add_argument("--timezone", default=WORK_WINDOW_DEFAULT_TIMEZONE, help="IANA timezone for naive --pause-at and display (default Asia/Shanghai)")
@@ -371,6 +454,7 @@ def main(argv=None):
                 args.state_dir,
                 run_for=args.run_for,
                 pause_at=args.pause_at,
+                drain=args.drain,
                 pause_now=args.pause_now,
                 clear=args.clear,
                 resume=args.resume,

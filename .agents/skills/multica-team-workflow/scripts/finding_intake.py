@@ -11,6 +11,7 @@ import sys
 import uuid
 
 import multica_api
+import queue_drain
 from native_contract import (CONTROL_HOLDS, WORK_WINDOW_HOLD_VALUE, WORK_WINDOW_KEY,
                              matches_control, parse_work_window, scope_digest)
 from runtime_bundle import installed_home
@@ -161,6 +162,8 @@ def reservations(cli, project, scope, control, agent=None):
     if (not matches_control(item, control, project, scope) or meta.get("mtw_native_scope") != scope
             or not meta.get("mtw_dispatcher_id")):
         raise ValueError("Invalid or held CONTROL")
+    if queue_drain.intake_closed(meta):
+        raise queue_drain.IntakeClosed("Draining existing issues")
     if holds and not (holds == {"mtw_native_operator_hold"} and agent
                       and meta["mtw_native_operator_hold"] == WORK_WINDOW_HOLD_VALUE
                       and _inflight_finding(cli, item, scope, agent)):
@@ -206,6 +209,10 @@ def submit(cli, project, scope, control, agent, snapshot, title, description, ki
             return dict(status="rescan")
         if not _covered(snapshot, current):
             return dict(status="rescan")
+
+        # Scans may span multiple pages while the administrator closes intake.
+        if pending().get(key) != agent:
+            raise RuntimeError("Missing finding reservation")
 
         # Never retry create after a lost response. Reconcile by the unique
         # marker, also checking that the next scan can actually see this row.
@@ -262,8 +269,11 @@ def main(argv=None):
         except SnapshotChanged:
             result = dict(status="rescan")
     else:
-        result = submit(multica_api.cli, args.project, args.scope, args.control, args.agent, args.snapshot,
-                        args.title, Path(args.description_file).read_text(encoding="utf-8-sig"), args.kind)
+        try:
+            result = submit(multica_api.cli, args.project, args.scope, args.control, args.agent, args.snapshot,
+                            args.title, Path(args.description_file).read_text(encoding="utf-8-sig"), args.kind)
+        except queue_drain.IntakeClosed:
+            result = dict(status="draining")
     print(json.dumps(result, ensure_ascii=False))
     return 0 if result.get("status") in (None, "created") else 2
 
