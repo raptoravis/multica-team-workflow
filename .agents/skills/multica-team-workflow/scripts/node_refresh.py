@@ -1,0 +1,246 @@
+"""Refresh only the instructions of existing nodes. No scheduling or configuration writes."""
+from contextlib import nullcontext, suppress
+from pathlib import Path
+import os
+import socket
+import subprocess
+import tempfile
+import time
+
+import multica_api as api
+import native
+import provision
+from installation_lock import installation_lock
+from installation_sets import descriptor, host_name
+from naming import local_name
+from native_autopilots import plan_rules, validate_schedule
+from native_contract import MERGE_SLOT_KEY, matches_control, scope_digest
+from runtime_bundle import runtime_scripts
+from setup_workflow import ROLES, WORKFLOW_VERSION, matches_scope, render_worker, repository_id, worktree
+from shared_cleanup import idle
+from workflow_admin import check_project, verify_workflow
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def read(home, name):
+    path = home / name
+    require(path.resolve() == path and path.is_file(), f"Missing or redirected {name}")
+    return api.load(path)
+
+
+def installation(home, repo, set_id):
+    meta = descriptor(home)
+    require(meta.get("hostname") == host_name() and not meta.get("provisioning")
+            and not any(home.glob("*.new")) and not (home / "cleanup-state.json").exists()
+            and not (home / "admin-switch.json").exists(), "Installation incomplete or on another machine")
+    state = read(home, "native.json")
+    manifests = list(home.glob("local-node-*.json"))
+    require(len(manifests) == 1, "Expected one local worker manifest")
+    workers = read(home, manifests[0].name)
+    team = read(home, "team.json")
+    require(manifests[0].name == f"local-node-{state['member']}.json"
+            and state["workflow_version"] == WORKFLOW_VERSION and state["repository"] == repository_id(repo)
+            and state["installation_mode"] == "admin" and state["set_id"] == set_id
+            and Path(state["repo_dir"]) == repo and state["embedded"] == read(home, "dispatch-config.json")
+            and state["embedded"]["native_scope"] == scope_digest(state)
+            and state["embedded"]["control_issue"] == state["control_issue"]
+            and not any(state.get(k) for k in ("pending_registration", "pending_runtime_updates",
+                                               "activation_rollback_pending", "paused_for_update_ids",
+                                               "paused_for_update")),
+            "Installation changed or full update pending")
+    require(meta.get("owner") == workers.get("owner") == team.get("owner", state["owner"]) == state["owner"],
+            "Cached owner mismatch")
+    for doc in (meta, team, workers):
+        for key in ("workspace", "project", "repo_dir", "set_id", "installation_mode"):
+            require(doc.get(key) == state[key], "Cached installation mismatch: " + key)
+    for doc in (team, workers):
+        for key in ("branch", "repository", "tech_lead", "profile", "workflow_version"):
+            require(doc.get(key) == state.get(key), "Cached project mismatch: " + key)
+    require(not read(home, "resources.json").get("pending"), "Unresolved resource creation")
+    require(team.get("control_issue") == state["control_issue"]
+            and team.get("merge_policy") == state["merge_policy"] == state["embedded"]["merge_policy"],
+            "Inconsistent workflow or merge policy")
+    for node in native.native_agents(state):
+        key = "dispatch" if node["role"] == "Dispatchbot" else node["role"].lower()
+        require(team.get(key) == node["agent_id"], "Admin node identity mismatch: " + key)
+    for role in ROLES:
+        require(team[role] == state[role], "Worker roster changed: " + role)
+    return state, workers
+
+
+def render(home, state, workers, node, scripts):
+    name, role = node["agent_name"], node["role"][:-3].lower()
+    repo = Path(state["repo_dir"])
+    directory = Path(node["working_directory"])
+    require(directory.is_dir(), f"Missing worktree for {name}")
+    worktree(repo, directory, "refs/remotes/origin/" + state["branch"])
+    if role in ROLES:
+        grant = workers.get("verify_git_authorization")
+        if role == "verify":
+            fields = ("workspace", "project", "owner", "repository", "branch", "member", "set_id", "profile")
+            require(grant and grant.get("scope") == {k: workers.get(k) for k in fields},
+                    "Verify authorization scope changed")
+        text, policy = render_worker(workers, role, name, directory, node["max_concurrent_tasks"],
+                                     repo, home, scripts, workers.get("worktree_root"), grant)
+        if role != "qa":
+            require(node.get("issue_workspace_policy") == policy, "Issue workspace policy changed")
+        return text
+    if role == "dispatch":
+        return native.render_dispatch(state, name, state["embedded"], scripts_dir=scripts,
+                                      config_file=home / "dispatch-config.json")
+    if role in ("scan", "test"):
+        scan = native.scan_authorization(state, state["owner"], state, None)
+        test = native.test_authorization(state, state["owner"], state, None) if role == "test" else None
+        require(scan["publish"] in ("allow", "split", "deny") and
+                (not test or test["publish"] in ("allow", "deny")), "Publisher authorization changed")
+        return native.render_publisher(state, node, scripts, state["control_issue"], scan, test)
+    return native.render_admin_node(state, node, scripts_dir=scripts, HOME=home, SCOPE=scope_digest(state))
+
+
+def control(state):
+    iid = state["control_issue"]
+    item = api.cli("issue", "get", iid)
+    meta = item.get("metadata") or {}
+    require(matches_control(item, iid, state["project"], scope_digest(state))
+            and item.get("workspace_id") == state["workspace"]
+            and meta.get("mtw_native_scope") == scope_digest(state)
+            and meta.get("mtw_dispatcher_id") == state["embedded"]["dispatcher_agent"]
+            and MERGE_SLOT_KEY not in meta and not meta.get("mtw_admin_transfer")
+            and not meta.get("mtw_native_maintenance"), "CONTROL changed, merging or under maintenance")
+
+
+def rules(home, state):
+    plans = plan_rules(home, state, state, api.cli)
+    for lane, plan in plans.items():
+        data, spec = plan["data"], plan["spec"]
+        if lane == "test" and not plan["id"] and not any(n["role"] == "Testbot" for n in state["agents"]):
+            continue
+        role = "Generalbot" if lane.startswith("general_") else {
+            "dev": "Dispatchbot", "qa": "Dispatchbot", "scan": "Scanbot", "test": "Testbot"}.get(lane)
+        require(data and lane != "ci" and state.get(spec["state_key"]) == plan["id"]
+                and any(n["role"] == role and n["agent_id"] == data["autopilot"]["assignee_id"]
+                        for n in state["agents"])
+                and data["autopilot"]["description"] == spec["prompt"], "Rule migration requires full update")
+        validate_schedule(data["triggers"], spec)
+
+
+def grants(text):
+    # Do not restore a revoked grant from an out-of-date local manifest.
+    return [line for line in text.splitlines() if line.startswith(
+        ("MTW_VERIFY_", "提交和推送选择为 ", "授权 allow。", "授权 deny。"))]
+
+
+def inspect(home, state, workers, roles, scripts):
+    admins = native.native_agents(state)
+    require(admins and admins[0]["agent_id"] == state["embedded"]["dispatcher_agent"], "Dispatch mismatch")
+    selected = [n for n in workers["agents"] + admins if n["role"][:-3].lower() in roles]
+    require(roles == {n["role"][:-3].lower() for n in selected}
+            and len(selected) == len({n["agent_id"] for n in selected}), "Unknown or duplicate node")
+    project = state["project"]
+    jobs = {
+        "authority": lambda: check_project(api.cli, workers, state, state["owner"]),
+        "workflow": lambda: verify_workflow(api.cli, state, read(home, "resources.json")),
+        "rules": lambda: rules(home, state),
+        "control": lambda: control(state),
+        "project": lambda: api.cli("project", "get", project),
+        "runtimes": lambda: api.cli("runtime", "list"),
+    }
+    for node in selected:
+        jobs[node["agent_id"]] = lambda n=node: api.cli("agent", "get", n["agent_id"])
+    data = api.parallel_reads(jobs)
+    p = data["project"]
+    require(p["id"] == project and p["workspace_id"] == state["workspace"] and not p.get("archived_at"),
+            "Project changed or archived")
+    changes = []
+    for node in selected:
+        name, aid, role = node["agent_name"], node["agent_id"], node["role"][:-3].lower()
+        manifest = workers if role in ROLES else state
+        agent = data[aid]
+        runtime = provision.unique(data["runtimes"], "id", manifest["bindings"][name])
+        daemon = os.environ.get("MULTICA_DAEMON_ID")
+        host = socket.gethostname().lower()
+        require(runtime and runtime["owner_id"] == state["owner"] and runtime["provider"].lower() == node["engine"]
+                and runtime["workspace_id"] == state["workspace"]
+                and (runtime.get("daemon_id") == daemon if daemon else
+                     (runtime.get("device_info") or "").split(" · ")[0].strip().lower() in {host, host_name()})
+                and agent["id"] == aid and agent["name"] == name and agent["workspace_id"] == state["workspace"]
+                and agent["owner_id"] == state["owner"] and agent["runtime_id"] == runtime["id"]
+                and not agent.get("archived_at") and matches_scope(state, agent, role)
+                and (role not in ROLES or aid in state[role])
+                and agent["max_concurrent_tasks"] == node.get("max_concurrent_tasks", 1)
+                and provision.arguments(agent.get("custom_args")) == provision.arguments(node.get("custom_args"))
+                and all((agent.get(k) or "") == (node[k] or "") for k in ("model", "thinking_level") if k in node),
+                "Node binding changed: " + name)
+        path = home / "skills" / local_name(name) / "SKILL.md"
+        require(path.resolve() == path == Path(node["instructions"]), "Invalid node instructions path")
+        previous = path.read_text(encoding="utf8")
+        desired = render(home, state, workers, node, scripts)
+        current = agent["instructions"].strip()
+        require(grants(current) == grants(desired), "Git authorization change requires full update: " + name)
+        require(matches_scope(state, dict(name=name, instructions=desired), role)
+                and current in (previous.strip(), desired.strip()), "Remote instructions changed: " + name)
+        if current == desired.strip() == previous.strip():
+            print("Unchanged", name)
+            continue
+        api.check_command_length(api.cli_command("agent", "update", aid, "--instructions", desired))
+        changes.append((agent, path, previous, desired))
+    return changes
+
+
+def replace(path, previous, text):
+    require(path.resolve() == path and path.read_text(encoding="utf8") == previous, "Local instructions changed")
+    fd, tmp = tempfile.mkstemp(dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf8") as stream:
+            stream.write(text)
+        os.replace(tmp, path)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+
+
+def publish(state, change):
+    agent, path, previous, desired = change
+    aid = agent["id"]
+    if agent["instructions"].strip() != desired.strip():
+        api.parallel_reads({
+            "control": lambda: control(state),
+            "released": lambda: provision.ensure_released(state["project"], {aid}),
+            "tasks": lambda: idle(api.cli, agent),
+        })
+        fresh = provision.refresh_agent(agent)
+        require(fresh["status"] == "idle", "Node became busy: " + agent["name"])
+        # A lost response may already have applied the change. Always verify, never replay.
+        with suppress(RuntimeError, OSError, ValueError, subprocess.SubprocessError):
+            api.cli("agent", "update", aid, "--instructions", desired)
+        provision.refresh_agent(dict(agent, instructions=desired))
+    replace(path, previous, desired)
+    print("Verified", agent["name"])
+
+
+def refresh(home, repo, set_id, requested, *, apply=False):
+    start = time.monotonic()
+    names = requested.split(",")
+    roles = set(names)
+    require(len(roles) == len(names) and roles <= set(ROLES) | {"dispatch", "issue", "scan", "test", "general"},
+            "Specify comma-separated node roles")
+    with installation_lock(home, "node refresh") if apply else nullcontext():
+        state, workers = installation(home, repo, set_id)
+        api.workspace_id.set(state["workspace"])
+        api.profile.set(state.get("profile") or None)
+        scripts = runtime_scripts(home, apply=False)
+        changes = inspect(home, state, workers, roles, scripts)
+        for agent, _, _, _ in changes:
+            print("Update", agent["name"], agent["status"])
+        if changes:
+            provision.ensure_released(state["project"], {agent["id"] for agent, *_ in changes})
+            require(all(agent["status"] == "idle" for agent, *_ in changes), "Selected nodes still busy")
+        if apply and changes:
+            require(runtime_scripts(home, apply=True) == scripts, "Runtime changed after preview")
+            for change in changes:
+                publish(state, change)
+        print("Applied" if apply else "Preview", scripts.parent.name, len(changes), "nodes",
+              round(time.monotonic() - start, 2), "seconds")

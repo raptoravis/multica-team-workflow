@@ -109,6 +109,41 @@ def render_admin_node(config, node, *, scripts_dir=None, **extra):
     return content + "\n" + scope_marker(config, name, node["role"][:-3].lower()) + "\n"
 
 
+def render_publisher(scope, node, scripts_dir, control, grant, test_grant):
+    catalog = grant["scope"]["path"]
+    if node["role"] == "Scanbot":
+        return render_admin_node(
+            scope, node, scripts_dir=scripts_dir, ROOT=node["working_directory"], REPOSITORY=scope["repository"],
+            BRANCH=scope["branch"], SCOPE=scope_digest(scope), CONTROL=control, CATALOG=catalog,
+            PROFILE=scope.get("profile") or "", PARTS_ROOT=parts_root(catalog), PUBLISH=grant["publish"])
+    if node["role"] == "Testbot":
+        pw_root_rel = test_grant["scope"]["playwright_root"]
+        pw_test_dir = test_grant["scope"]["playwright_test_dir"]
+        test_allowlist = ", ".join(allowlist_patterns(playwright_root=pw_root_rel, playwright_test_dir=pw_test_dir))
+        return render_admin_node(
+            scope,
+            node,
+            scripts_dir=scripts_dir,
+            ROOT=node["working_directory"],
+            REPOSITORY=scope["repository"],
+            BRANCH=scope["branch"],
+            SCOPE=scope_digest(scope),
+            CONTROL=control,
+            PROFILE=scope.get("profile") or "",
+            PUBLISH=test_grant["publish"],
+            PLAYWRIGHT_ROOT=pw_root_rel or ".",
+            PLAYWRIGHT_TEST_DIR=pw_test_dir,
+            TEST_ALLOWLIST=test_allowlist,
+            TEST_ORIGIN_LABEL=TEST_BUG_SOURCE_LABEL,
+            PLAYWRIGHT_LOOP_GUIDE=playwright_loop_guide(
+                node["engine"], playwright_root=pw_root_rel, playwright_test_dir=pw_test_dir
+            ),
+            CATALOG=catalog,
+            PARTS_ROOT=parts_root(catalog),
+        )
+    raise ValueError("Not a publisher node")
+
+
 def merge_policy(old, requested=None, transfer=None):
     """Only a fresh installation defaults to auto. Older dispatchers were manual."""
     if requested is None:
@@ -668,35 +703,10 @@ def provision_native(team, home, user, *, member, rows=None, runtime_loader=None
     dispatch_config_path = home / "dispatch-config.json"
     instructions = render_dispatch(scope, name, embedded, scripts_dir=scripts_dir, config_file=dispatch_config_path)
     node["preview_instructions"] = instructions
-    scanner["preview_instructions"] = render_admin_node(
-        scope, scanner, scripts_dir=scripts_dir, ROOT=scanner["working_directory"], REPOSITORY=scope["repository"], BRANCH=scope["branch"],
-        SCOPE=scope_digest(scope), CONTROL=control, CATALOG=catalog, PROFILE=scope.get("profile") or "",
-        PARTS_ROOT=parts_root(catalog), PUBLISH=grant["publish"])
-    if test_node:
-        pw_root_rel = test_grant["scope"]["playwright_root"]
-        pw_test_dir = test_grant["scope"]["playwright_test_dir"]
-        test_allowlist = ", ".join(allowlist_patterns(playwright_root=pw_root_rel, playwright_test_dir=pw_test_dir))
-        test_node["preview_instructions"] = render_admin_node(
-            scope,
-            test_node,
-            scripts_dir=scripts_dir,
-            ROOT=test_node["working_directory"],
-            REPOSITORY=scope["repository"],
-            BRANCH=scope["branch"],
-            SCOPE=scope_digest(scope),
-            CONTROL=control,
-            PROFILE=scope.get("profile") or "",
-            PUBLISH=test_grant["publish"],
-            PLAYWRIGHT_ROOT=pw_root_rel or ".",
-            PLAYWRIGHT_TEST_DIR=pw_test_dir,
-            TEST_ALLOWLIST=test_allowlist,
-            TEST_ORIGIN_LABEL=TEST_BUG_SOURCE_LABEL,
-            PLAYWRIGHT_LOOP_GUIDE=playwright_loop_guide(
-                test_node["engine"], playwright_root=pw_root_rel, playwright_test_dir=pw_test_dir
-            ),
-            CATALOG=catalog,
-            PARTS_ROOT=parts_root(catalog),
-        )
+    for publisher in (scanner, test_node):
+        if publisher:
+            publisher["preview_instructions"] = render_publisher(
+                scope, publisher, scripts_dir, control, grant, test_grant)
     registration = dict(scope, agents=nodes, retired_agents=[], issue_members=issue_members, scan_git_authorization=grant,
                         issue_public_to_workspace=issue_workspace,
                         bindings=dict(node_runtimes))

@@ -1,8 +1,8 @@
 {
   "README.md": {
     "selected_sha256": null,
-    "live_sha256": "9ad92990dfb31e3b7c0c7444a52d208af6362df453eab9fc4021b9e0e4e8d9dd",
-    "reason": "Document receipt enforcement, orphan recovery, deployment checks, history checkpoints, direct runner integration, compact context and CI shards."
+    "live_sha256": "c81734b96e528b30116cf1d7be4745692959581c977649a9cb64df4f29aef977",
+    "reason": "Document receipt enforcement, orphan recovery, deployment checks, history checkpoints, direct runner integration, compact context and CI shards. Document scoped refresh and its offline benchmark."
   },
   ".agents/skills/multica-team-workflow/templates/multica-qabot-runner.tmpl": {
     "selected_sha256": "9d5e0766314df01abd1bde4db5581d54ef0f71eb7085fb76e1e2ca2702ddc23a",
@@ -33,5 +33,10 @@
     "selected_sha256": "7feaf03aa782915685c7802b23747ff852ff4119b6f27f5f4b594d6bb0e3d63d",
     "live_sha256": "d208bda115b6c4402e54e99e5cb6ab76b38d1e88fc99b3a86953cdd05329e5b0",
     "reason": "Remove duplicate unconditional wake from the shared Dev and Review template. The role-specific completion hook remains conditional on dispatch_wake."
+  },
+  ".agents/skills/multica-team-workflow/SKILL.md": {
+    "selected_sha256": "0b84f765a4cfbf2d7ed113bda07d845add7e47820334a9daa0dce35e050ee8c5",
+    "live_sha256": "98f354323349283f26ee94ae7ee938b9d2967b1620dcc34f533b88d95f2210a0",
+    "reason": "Prefer scoped refresh for installed admin nodes with instruction or runtime changes only."
   }
 }

@@ -1246,6 +1246,7 @@ def main(argv=None):
     parser.add_argument("--repo-dir", default=".")
     parser.add_argument("--state-dir", help="Configuration cache directory, separate from the code repository")
     parser.add_argument("--set", dest="set_id", help="Select a cached bot set by its local ID")
+    parser.add_argument("--refresh-nodes", metavar="ROLES", help="仅更新已安装管理员套件指定角色的脚本和指令，例如 qa,test,dispatch。需 --reuse，保留调度设置")
     parser.add_argument("--new-set", action="store_true", help="Create another independent set, preserving all existing sets")
     parser.add_argument("--postfix", help="Choose the suffix before first bot creation; supports {machine}, {engine}, {provider}, {set}; --postfix= explicitly selects no suffix")
     parser.add_argument("--node-postfix", action="append", help="Override one node's postfix: role.provider=SUFFIX (repeatable)")
@@ -1336,7 +1337,19 @@ def main(argv=None):
         "--team", action="store_true", help="Also initialize the central team configuration"
     )
     try:
-        configure(parser.parse_args(argv))
+        args = parser.parse_args(argv)
+        if args.refresh_nodes is not None:
+            from node_refresh import refresh
+            allowed = {"refresh_nodes", "repo_dir", "state_dir", "set_id", "reuse", "non_interactive", "apply"}
+            defaults = vars(parser.parse_args([]))
+            if not args.reuse or not args.state_dir or any(
+                    v != defaults[k] for k, v in vars(args).items() if k not in allowed):
+                parser.error("--refresh-nodes requires --reuse --state-dir and cannot change configuration")
+            repo = Path(git(args.repo_dir, "rev-parse", "--show-toplevel")).resolve()
+            home = select_set(args, repo, choose, False)
+            refresh(home, repo, args.set_id, args.refresh_nodes, apply=args.apply)
+            return
+        configure(args)
     except ChoiceRequired:
         raise SystemExit(2)
     except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as error:

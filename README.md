@@ -287,8 +287,17 @@ python "$scripts/general_control.py" --state-dir $state --restore "mtw:Dev-alice
 $scripts = ".agents/skills/multica-team-workflow/scripts"
 $state = ".multica/cache/dokiworlds"
 $update = @("--non-interactive", "--repo-dir", "D:/dev/dokiworlds.git", "--state-dir", $state, "--set", "default", "--reuse")
-python "$scripts/wizard.py" @update
+# 仅更新 QA、Testbot 和 Dispatch 的运行脚本和指令
+python "$scripts/wizard.py" @update --refresh-nodes qa,test,dispatch
 ```
+
+日常更新脚本和指令时，用 `--refresh-nodes` 指定涉及的角色，可选 `qa,dev,review,verify,dispatch,issue,scan,test,general`。上例适用于部署检查同时影响三种角色的情况。共享模块有多个调用方时，列出所有受影响的角色。向导核实原管理员、项目、工作流、调度规则和节点身份，按已有授权重新生成指令。只写指定节点有变化的指令，保留规则状态、工作窗口、调用权限、环境、模型和并发。选中的待更新节点有任务或交接时，等待释放后再执行。其他角色的在途任务继续使用旧版本。
+
+获准后对同一组选项加 `--apply`。中途失败时保留已核实的更新，重新预览再应用可跳过已完成的节点。用 `native_health.py` 和下一轮实际 Run 核实脚本版本。不要为了验证而恢复已暂停的规则。
+
+如果要迁移配置、修改权限和并发、调整节点或调度、更新需要停机切换的协议，或无法确认调用范围，执行完整预览 `python "$scripts/wizard.py" @update`，并按需追加配置参数。成员套件也沿用原入口。
+
+在技能目录运行 `python tests/benchmark_node_refresh.py` 可离线比较两种流程。它模拟 Dispatch 和 Scanbot 的指令更新，验证回读结果和最终调度一致，统计预览到应用的中位耗时和请求数。每次模拟请求默认延迟 100 毫秒，可用 `--latency-ms` 调整。测试不访问真实 Multica，不计排队时间。
 
 已有 Testbot 的套件沿用节点、发布授权和 Playwright 目录。旧管理员套件首次补装时，若尚未选择，向导会以退出码 2 列出选项。把选择追加到上面的 `$update`，预览和应用使用同一组选项。
 

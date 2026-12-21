@@ -217,6 +217,26 @@ def verify_git_instructions(decision):
     )
 
 
+def render_worker(scope, role, name, path, limit, repo, home, scripts_dir, wt_root, decision):
+    skill = "multica-" + ROLES[role]
+    content = worker_template(skill, role)
+    if role in PARALLEL_ROLES:
+        content += f"\n{CONCURRENCY_MARKER}{limit}\n"
+    policy = workspace_policy(repo, scope, common(repo), worktree_root=wt_root)
+    content = render(content, dict(
+        TECH_LEAD=scope["tech_lead"], BRANCH=scope["branch"], NODE=name, DIRECTORY=path,
+        ISSUE_WORKSPACE_POLICY=json.dumps(policy, ensure_ascii=False, separators=(",", ":")),
+        PROJECT=scope["project"], WORKSPACE=scope["workspace"], SCRIPTS=scripts_dir,
+        CHECKS_FILE=home / "checks.json", REPOSITORY=scope["repository"],
+        NATIVE_SCOPE=scope_digest(scope), QA_ORIGIN_LABEL=QA_BUG_SOURCE_LABEL,
+        VERIFY_GIT_AUTHORIZATION=verify_git_instructions(decision) if role == "verify" else "",
+    ))
+    if role == "qa":
+        content += doki_qa_instructions(scope, repo, scripts_dir)
+    content += "\n" + scope_marker(scope, name, role) + "\n"
+    return content, policy
+
+
 def install(args, *, preview=False, write_manifest=True):
     repo = Path(git(args.repo_dir, "rev-parse", "--show-toplevel")).resolve()
     home = Path(getattr(args, "state_dir", None) or repo / ".multica").absolute()
@@ -271,6 +291,7 @@ def install(args, *, preview=False, write_manifest=True):
         project=args.project,
         repository=repository_id(repo),
         branch=args.branch,
+        tech_lead=args.tech_lead,
         workflow_version=WORKFLOW_VERSION,
     )
     decision = getattr(args, "verify_git_authorization", None)
@@ -312,21 +333,8 @@ def install(args, *, preview=False, write_manifest=True):
                 raise ValueError("Redirected skill path")
             if not preview:
                 target.parent.mkdir(parents=True, exist_ok=True)
-            content = worker_template(skill, role)
-            if role in PARALLEL_ROLES:
-                content += f"\n{CONCURRENCY_MARKER}{limits[role]}\n"
-            policy = workspace_policy(repo, scope, common(repo), worktree_root=wt_root)
-            content = render(content, dict(
-                TECH_LEAD=args.tech_lead, BRANCH=args.branch, NODE=name, DIRECTORY=path,
-                ISSUE_WORKSPACE_POLICY=json.dumps(policy, ensure_ascii=False, separators=(",", ":")),
-                PROJECT=args.project, WORKSPACE=args.workspace, SCRIPTS=scripts_dir,
-                CHECKS_FILE=manifest.parent / "checks.json", REPOSITORY=scope["repository"],
-                NATIVE_SCOPE=scope_digest(scope), QA_ORIGIN_LABEL=QA_BUG_SOURCE_LABEL,
-                VERIFY_GIT_AUTHORIZATION=verify_git_instructions(decision) if role == "verify" else "",
-            ))
-            if role == "qa":
-                content += doki_qa_instructions(scope, repo, scripts_dir)
-            content += "\n" + scope_marker(scope, name, role) + "\n"
+            content, policy = render_worker(scope, role, name, path, limits.get(role, 1), repo, home,
+                                            scripts_dir, wt_root, decision)
             if not preview:
                 target.write_text(content, encoding="utf-8")
             agents.append(
@@ -361,7 +369,6 @@ def install(args, *, preview=False, write_manifest=True):
         postfix=postfix,
         node_postfix=node_postfix,
         set_id=getattr(args,"set_id",old.get("set_id","default")),
-        tech_lead=args.tech_lead,
         worker_concurrency=concurrency,
         agents=agents,
         retired_agents=list(prior.values()),
