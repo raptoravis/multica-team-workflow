@@ -193,6 +193,61 @@ class GateTests(unittest.TestCase):
 
 
 class DeploymentTests(unittest.TestCase):
+    def test_github_catalog_proof_includes_both_sides_of_renames_and_requires_complete_history(self):
+        live, tip = "a" * 40, "b" * 40
+        info = dict(branch="dev", commit=live)
+        entry = dict(filename=".mtw/features/index.json", status="modified")
+        moved = dict(entry, status="renamed", previous_filename=".mtw/features/old.json")
+        good = dict(status="ahead", merge_base_commit={"sha": live}, files=[entry, moved])
+        self.assertEqual(deploy.github_version(info, tip, lambda _: good), live)
+        for delta in (dict(status="diverged"), dict(merge_base_commit={"sha": tip}),
+                      dict(files=[]), dict(files=[entry]*300), dict(files=[entry, None]),
+                      dict(files=[dict(moved, previous_filename="frontend/game.ts")]),
+                      dict(files=[dict(entry, status="renamed")]),
+                      *(dict(files=[entry, dict(entry, filename=p)]) for p in
+                        (".mtw/features-old/x", ".mtw/features/../test", ".mtw/tests/manifest.json", "app.py"))):
+            with self.subTest(delta=str(delta)[:100]), self.assertRaises(ValueError):
+                deploy.github_version(info, tip, lambda _: good | delta)
+        for invalid in (dict(branch="test"), dict(available=False), dict(commit="f"*12)):
+            with self.assertRaises(ValueError):
+                deploy.github_version(info | invalid, tip, lambda _: {"sha": live})
+
+    def test_testbot_keeps_live_version_and_pins_receipt_to_catalog_tip(self):
+        live, tip = "a" * 40, "b" * 40
+        info = dict(branch="dev", commit=live[:12])
+        responses = {"rev-parse": live, "merge-base": live, "ls-remote": tip + "\trefs/heads/dev",
+                     "diff": "M\0.mtw/features/index.json\0A\0.mtw/features/gameplay/part-new.json\0"}
+
+        def git(repo, cmd, *args):
+            if cmd == "--no-replace-objects":
+                cmd = args[0]
+                self.assertIn(live, args)
+                self.assertIn(tip, args)
+                if cmd == "diff":
+                    self.assertIn("--no-renames", args)
+            return responses[cmd]
+
+        proof = dict(host=deploy.HOST, base=tip, version=live[:12], suite=deploy.SUITE_ID, passed=len(deploy.REQUIRED))
+        with patch.object(deploy, "deployment", return_value=info):
+            deploy.verify_receipt(".", tip, proof, git)
+            for key, value in (("diff", responses["diff"] + "M\0src/code.py\0"),
+                               ("diff", "M\0.mtw/features/index.json"), ("merge-base", "c"*40),
+                               ("ls-remote", live + "\trefs/heads/dev")):
+                with patch.dict(responses, {key: value}), self.assertRaises(ValueError):
+                    deploy.verify_receipt(".", tip, proof, git)
+
+    def test_readonly_qa_rechecks_remote_and_reports_both_versions(self):
+        live, tip = "a"*40, "b"*40
+        ref = "\trefs/heads/dev"
+        with patch("setup_workflow.repository_id", return_value=deploy.DOKI), \
+                patch("setup_workflow.git", side_effect=[tip+ref, tip+ref, tip+ref, live+ref]), \
+                patch.object(deploy, "deployment", return_value=dict(branch="dev", commit=live)), \
+                patch("general_delivery.github", return_value=dict(status="ahead", merge_base_commit={"sha": live},
+                     files=[dict(status="added", filename=".mtw/features/index.json")])):
+            self.assertEqual(deploy.qa_versions("."), dict(catalog_sha=tip, deployed_sha=live))
+            with self.assertRaisesRegex(ValueError, "changed"):
+                deploy.qa_versions(".")
+
     def test_requires_unambiguous_version_and_current_branch(self):
         sha = "a" * 40
         for branch, version, matches, remote, valid in (

@@ -151,7 +151,21 @@ def worker_done(cli, iid, ticket, *, now=None):
         raw = subprocess.check_output(["git", "diff", "--no-ext-diff", "--no-textconv", "--no-renames",
                                        "--name-only", "-z", parsed["base"], parsed["tree"], "--"], timeout=30)
         paths = sorted(set(raw.decode("utf-8").rstrip("\0").split("\0"))) if raw else []
-        value = json.dumps(dict(candidate=candidate, files=paths), separators=(",", ":"), ensure_ascii=False)
+        payload = dict(candidate=candidate, files=paths)
+        value = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+        previous = parse_candidate(claim.get("input"))
+        if previous and previous["tree"] and previous["tree"] != parsed["tree"]:
+            try:
+                diff = subprocess.check_output(
+                    ["git", "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-only", "-z",
+                     previous["tree"], parsed["tree"], "--"], timeout=15, stderr=subprocess.DEVNULL)
+                delta = diff.decode("utf8").rstrip("\0").split("\0") if diff else []
+                extended = json.dumps(dict(payload, rework=delta), separators=(",", ":"), ensure_ascii=False)
+                if len(extended.encode()) <= 12000:
+                    value = extended
+            except (OSError, UnicodeError, subprocess.SubprocessError):
+                pass  # Optional hint. Always retain the complete overlap list.
+
         if paths and len(value.encode()) <= 12000:
             cli("issue", "metadata", "set", iid, "--key", "mtw_candidate_files", "--type", "string", "--value", value)
             count = len(paths)

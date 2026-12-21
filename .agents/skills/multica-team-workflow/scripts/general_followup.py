@@ -23,8 +23,17 @@ ALERTS = {
 }
 
 
+def history_file(home):
+    folder = Path(home).absolute() / "general-records"
+    if folder.resolve() != folder or folder.is_symlink():
+        raise ValueError("Generalbot history directory redirected")
+    return folder / "general-history.json"
+
+
 def read_history(home, state):
-    path = Path(home) / "general-history.json"
+    path = history_file(home)
+    if not path.exists():
+        path = Path(home) / "general-history.json"
     if not path.exists():
         return {}
     if path.is_symlink() or path.resolve() != path.absolute():
@@ -36,7 +45,9 @@ def read_history(home, state):
 
 
 def store_history(home, state, history):
-    save(Path(home) / "general-history.json", dict(history, scope=scope_digest(state), control=state["control_issue"]))
+    path = history_file(home)
+    path.parent.mkdir(exist_ok=True)
+    save(path, dict(history, scope=scope_digest(state), control=state["control_issue"]))
 
 
 def collect_runs(state, data, history, api, now, issue=None):

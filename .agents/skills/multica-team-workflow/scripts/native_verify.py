@@ -1,6 +1,6 @@
 """Stateless, deterministic Verify runner invoked by the thin Verify / Deliver Agent shell.
 
-All durable state remains exclusively on Multica Issues, Git, and GitHub.
+Workflow state lives on Multica Issues, Git, and GitHub. Check receipts stay on the verifying machine.
 No local mutable database or background scheduler is created.
 """
 
@@ -16,6 +16,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 import multica_api
+from verification_receipt import Receipt, _file_hash
 from native_admission import negative_checks, source_type_blocker, stage_one_blocker
 from checks import load_checks_spec, select_commands_for_paths
 from native_contract import (
@@ -560,11 +561,12 @@ class NativeVerifier:
                 or current.get("mtw_native_scope") != self.scope or current.get("mtw_ticket") != ticket
                 or current.get("mtw_consumed") == ticket
                 or str(current.get("mtw_result", "")).startswith(ticket + ":")
+                or (require_active and current.get("mtw_native_preflight") != meta.get("mtw_native_preflight"))
                 or any(current.get(k) != meta.get(k) for k in fields)):
             return None
         return fresh
 
-    def _write_preflight(self, ctx, status, reasons):
+    def _write_preflight(self, ctx, status, reasons, **details):
         if not self._current_assignment(ctx):
             return False
         payload = compact_json(dict(
@@ -572,7 +574,7 @@ class NativeVerifier:
             agent=self.agent_id,
             checked_at=self.io.now().strftime("%Y-%m-%dT%H:%M:%SZ"),
             status=status,
-            reasons=list(reasons),
+            reasons=list(reasons), **details,
         ))
         self._set_meta(self.issue_id, "mtw_native_preflight", payload)
         return True
@@ -710,6 +712,7 @@ class NativeVerifier:
         path = Path(checks_file).absolute()
         if self.runtime_home and (path != Path(self.runtime_home) / "checks.json" or path.resolve() != path):
             return dict(action="run-checks", ok=False, reasons=["untrusted_checks_file"])
+        fingerprint = _file_hash(path)
         spec = load_checks_spec(path)
         if spec["executor"] != "host":
             return dict(action="run-checks", ok=False, reasons=["non_host_executor_unsupported"])
@@ -728,10 +731,29 @@ class NativeVerifier:
             if ws_cmd not in commands:
                 commands = [ws_cmd, *commands]
 
+        receipt = Receipt(self, ctx)
+        previous = receipt.read()
+        receipt.reset()  # Never accept an older success after a failed or interrupted retry.
         before, before_errors = self._inspect_worktree(worktree, expect_clean_unstaged=bool(self.runtime_home))
-        if self.runtime_home and before_errors:
+        if before_errors:
             return dict(action="run-checks", ok=False, reasons=before_errors)
-        ev_dir = Path(evidence_dir)
+        if stage_one:
+            previous = []
+        else:
+            preflight = parse_json_str(ctx["meta"].get("mtw_native_preflight")) or {}
+            targets = preflight.get("targets", []) if isinstance(preflight, dict) else []
+            if (not isinstance(targets, list) or not 1 <= len(targets) <= 2 or not before
+                    or preflight.get("ticket") != ctx["ticket"] or preflight.get("status") != "ready"
+                    or preflight.get("agent") != self.agent_id or before["branch"] or before["merge"] != "-"
+                    or before["tree"] != self.io.git(worktree, "rev-parse", "HEAD^{tree}")[1]):
+                return dict(action="run-checks", ok=False, reasons=["invalid_stage2_checkout"])
+            if before["head"] == targets[0]:
+                previous = []
+            if [r["head"] for r in previous] + [before["head"]] != targets[:len(previous)+1]:
+                return dict(action="run-checks", ok=False, reasons=["unexpected_stage2_target"])
+        ev_dir = Path(evidence_dir).absolute()
+        if not stage_one:
+            ev_dir = ev_dir / before["head"]
         ev_dir.mkdir(parents=True, exist_ok=True)
         cache = None
         parallel = False
@@ -777,12 +799,16 @@ class NativeVerifier:
         if self.runtime_home and (not after or not before or before["branch"] != after["branch"]
                                   or before["merge"] != after["merge"]):
             tree_unchanged = False
-        if cache and all_passed and tree_unchanged and not after_errs:
-            fresh = self._load_context()
-            if fresh["reasons"] or fresh["ticket"] != ctx["ticket"] or fresh["claim"] != ctx["claim"]:
+        if all_passed and tree_unchanged and not after_errs:
+            fresh = self._current_assignment(ctx)
+            if not fresh or issue_meta(fresh).get("mtw_native_preflight") != ctx["meta"].get("mtw_native_preflight"):
                 after_errs.append("ownership_changed")
-            elif not resumed:
-                cache.record(results)
+            elif len(results) != len(commands) or [r["command"] for r in results] != commands:
+                after_errs.append("incomplete_checks")
+            else:
+                receipt.record(path, fingerprint, previous, after, results)
+                if cache and not resumed:
+                    cache.record(results)
         return dict(
             action="run-checks",
             ok=all_passed and tree_unchanged and not after_errs,
@@ -816,7 +842,7 @@ class NativeVerifier:
                 reasons.append("stage_input_mismatch")
         if not reasons:
             fresh = self._current_assignment(ctx, require_active=True)
-            if not fresh or issue_meta(fresh).get("mtw_native_preflight") != meta.get("mtw_native_preflight"):
+            if not fresh:
                 reasons.append("ownership_changed")
         if reasons:
             return dict(action="report-failure", ok=False, reasons=reasons)
@@ -1424,7 +1450,7 @@ class NativeVerifier:
             else:
                 targets = [merged_oid, tip_sha]
 
-        if not self._write_preflight(ctx, "ready", []):
+        if not self._write_preflight(ctx, "ready", [], targets=targets):
             return dict(action="stage2-plan", outcome="human", reasons=["ownership_changed"])
         return dict(
             action="stage2-plan",
@@ -1468,6 +1494,13 @@ class NativeVerifier:
             ):
                 self._report_result(ticket, "human")
                 return dict(action="finalize", outcome="human", reasons=["stage1_finalize_mismatch", *errs])
+            proof = Receipt(self, ctx).read()
+            pf = parse_json_str(meta.get("mtw_native_preflight")) or {}
+            if (not isinstance(pf, dict) or len(proof) != 1 or proof[0]["head"] != snapshot["head"] or proof[0]["tree"] != snapshot["tree"]
+                    or pf.get("status") != "ready" or pf.get("ticket") != ticket or pf.get("agent") != self.agent_id
+                    or not reviewed or not reviewed.endswith(":" + cand["raw"])
+                    or not self._current_assignment(ctx, require_active=True)):
+                return dict(action="finalize", outcome="human", reasons=["missing_or_stale_check_receipt"])
             tested_val = f"{ticket}:{reviewed}"
             self._set_meta(self.issue_id, "mtw_tested", tested_val)
             self._report_result(ticket, "tested")
@@ -1498,7 +1531,7 @@ class NativeVerifier:
             self.io.git(worktree, "fetch", "--no-tags", "origin", f"refs/heads/{self.branch}")
             _, live_tip, _ = self.io.git(worktree, "rev-parse", "FETCH_HEAD")
             _, merged_tree, _ = self.io.git(worktree, "rev-parse", f"{merged_oid}^{{tree}}")
-            _, wt_errs = self._inspect_worktree(worktree, expect_clean_unstaged=True)
+            checkout, wt_errs = self._inspect_worktree(worktree, expect_clean_unstaged=True)
             if wt_errs:
                 self._report_result(ticket, "human")
                 return dict(action="finalize", outcome="human", reasons=wt_errs)
@@ -1513,6 +1546,13 @@ class NativeVerifier:
                 self._report_result(ticket, "human")
                 return dict(action="finalize", outcome="human", reasons=["target_history_rewritten"])
 
+            proof = Receipt(self, ctx).read()
+            pf = parse_json_str(meta.get("mtw_native_preflight")) or {}
+            if (not isinstance(pf, dict) or shas_list != pf.get("targets") or [r["head"] for r in proof] != shas_list
+                    or proof[0]["tree"] != merged_tree or checkout["head"] != shas_list[-1]
+                    or checkout["tree"] != proof[-1]["tree"] or checkout["branch"] or checkout["merge"] != "-"
+                    or not self._current_assignment(ctx, require_active=True)):
+                return dict(action="finalize", outcome="human", reasons=["missing_or_stale_check_receipt"])
             if live_tip != shas_list[-1]:
                 _, diff_files, _ = self.io.git(worktree, "diff", "--name-only", f"{shas_list[-1]}..{live_tip}")
                 changed = [path.strip() for path in diff_files.splitlines() if path.strip()]
@@ -1602,7 +1642,13 @@ def main(argv=None):
         result = verifier.stage2_plan()
     else:
         result = verifier.finalize(tested_shas=args.tested_shas)
-    print(json.dumps(result, ensure_ascii=False, indent=2))
+    if args.action == "run-checks" and "results" in result:
+        rows = result.pop("results")
+        result.pop("changed_paths", None)
+        result["reused"] = [r["index"] for r in rows if r.get("reused")]
+        result["failed_logs"] = [r["log_file"] for r in rows if not r["passed"]]
+        result["evidence_dir"] = str(Path(rows[0]["log_file"]).parent) if rows else None
+    print(json.dumps(result, ensure_ascii=False, separators=(",", ":")))
     return 0
 
 

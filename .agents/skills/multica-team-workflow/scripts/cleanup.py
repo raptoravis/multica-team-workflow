@@ -39,7 +39,7 @@ def safe_home(home, repo):
         raise ValueError("Unsafe cleanup cache path")
     allowed = {".gitignore", "resources.json", "cleanup-state.json", "bindings.json", "checks.json",
                "team.json", "native.json", "set.json", "dispatcher-service.json", "dispatcher.log", "install-dispatcher.ps1", "skills",
-               "feishu-notify.json", "feishu-notify-state.json", "general-notify-state.json", "general-history.json", "general-operations.json", "releases", "verify-cache", "trial-results"}
+               "feishu-notify.json", "feishu-notify-state.json", "general-notify-state.json", "general-history.json", "general-records", "general-operations.json", "releases", "verify-cache", "trial-results"}
     for entry in home.iterdir():
         if entry.name not in allowed and not re.fullmatch(
             r"local-node-[A-Za-z0-9_-]+\.json(?:\.new)?|dispatch-[A-Za-z0-9_-]+\.(?:json|lock)(?:-journal)?|.+\.tmp", entry.name
@@ -52,6 +52,10 @@ def safe_home(home, repo):
         if (home / folder).exists():
             from runtime_bundle import validate_cache_entry
             validate_cache_entry(home / folder)
+    records = home / "general-records"
+    if records.exists() and (not records.is_dir() or any(
+            p.name != "general-history.json" or not p.is_file() for p in records.iterdir())):
+        raise ValueError("Unknown Generalbot records; preserve installation")
     observations = home / "trial-results"
     if observations.exists():
         for row in observations.iterdir():

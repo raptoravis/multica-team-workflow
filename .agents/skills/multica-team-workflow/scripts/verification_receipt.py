@@ -1,0 +1,54 @@
+"""Local acceptance proof shared by the run-checks and finalize processes."""
+
+import json
+from pathlib import Path
+
+from check_runtime import _atomic, _file_hash, digest
+
+
+class Receipt:
+    def __init__(self, worker, ctx):
+        root = Path(worker.runtime_home or (Path.home() / ".cache" / "multica-workflow"))
+        key = digest(["verify", worker.scope, worker.issue_id, worker.agent_id])
+        self.path = root / "verify-cache" / key / "receipt.json"
+        if self.path.resolve() != self.path or self.path.is_relative_to(Path(ctx["worktree"]).resolve()):
+            raise ValueError("Unsafe verification receipt path")
+        self.trusted = root / "checks.json" if worker.runtime_home else None
+        self.identity = digest([key, ctx["ticket"], ctx["stage"], ctx["claim"], ctx["worktree"],
+                                ctx["meta"].get("mtw_candidate"), ctx["meta"].get("mtw_native_preflight"),
+                                Path(__file__).resolve().parents[1].name])
+
+    def read(self):
+        try:
+            data = json.loads(self.path.read_text(encoding="utf8"))
+            if not isinstance(data, dict) or data.get("identity") != self.identity:
+                return []
+            spec = Path(data["spec"])
+            if ((self.trusted and spec != self.trusted) or spec.resolve() != spec
+                    or _file_hash(spec) != data["hash"]):
+                return []
+            rows = data["rows"]
+            if not isinstance(rows, list) or len(rows) > 2:
+                return []
+            for row in rows:
+                if not row["logs"] or not row["commands"] or not row["head"] or not row["tree"]:
+                    return []
+                for path, expected in row["logs"]:
+                    if _file_hash(Path(path)) != expected:
+                        return []
+            return rows
+        except (KeyError, OSError, TypeError, ValueError):
+            return []
+
+    def reset(self):
+        self.path.unlink(missing_ok=True)
+
+    def record(self, path, fingerprint, previous, snapshot, results):
+        if _file_hash(path) != fingerprint or not results or not all(
+                r["passed"] and r["exit_code"] == 0 for r in results):
+            raise ValueError("Checks changed before receipt")
+        logs = [[str(Path(r["log_file"]).absolute()), _file_hash(Path(r["log_file"]))] for r in results]
+        row = dict(head=snapshot["head"], tree=snapshot["tree"], logs=logs,
+                   commands=digest([r["command"] for r in results]))
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        _atomic(self.path, dict(identity=self.identity, spec=str(path), hash=fingerprint, rows=previous + [row]))

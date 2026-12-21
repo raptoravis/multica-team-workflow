@@ -89,7 +89,7 @@ def runtime_scripts(home, *, apply, source=SOURCE):
                 [sys.executable, "-I", "-B", "-c",
                  "import sys; sys.path.insert(0,sys.argv[1]); "
                  "import native_dispatch,native_verify,feature_catalog,playwright_agents,"
-                 "dispatch_runtime,check_runtime,dev_checks,model_trial,finding_intake,testbot_gate", str(stage / "scripts")],
+                 "dispatch_runtime,check_runtime,dev_checks,model_trial,finding_intake,testbot_gate,publisher_plan,dispatch_entry,worker_context", str(stage / "scripts")],
                 check=True, timeout=30, capture_output=True,
             )
             try:
@@ -122,5 +122,5 @@ def validate_cache_entry(entry):
                 raise ValueError(f"Invalid runtime release: {folder}")
             if _version(_release_files(folder)) != folder.name:
                 raise ValueError(f"Modified runtime release: {folder}")
-        elif any(p.name not in {"npm.json", "checks.json"} or not p.is_file() for p in folder.iterdir()):
+        elif any(p.name not in {"npm.json", "checks.json", "receipt.json"} or not p.is_file() for p in folder.iterdir()):
             raise ValueError(f"Unknown cached evidence: {folder}")

@@ -30,8 +30,8 @@ class NativeInstallation(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
         self.repo = self.root / "repo"
-        setup.git(setup.ROOT, "clone", "--no-local", "--depth", "1",
-                  setup.git(setup.ROOT, "rev-parse", "--show-toplevel"), str(self.repo))
+        from repo_fixture import clone_fixture
+        clone_fixture(self.repo)
         self.home = self.root / "controller" / ".multica" / "cache" / "native"
         setup.initialize_home(self.home)
         self.user = {"id":"owner"}
@@ -793,6 +793,7 @@ class NativeInstallation(unittest.TestCase):
         self.assertEqual(instructions.splitlines().count(POLICY["delivery_marker"]), 1)
         self.assertIn("MTW_NATIVE_BOT_PAUSE 1", instructions.splitlines())
         embedded_cfg = json.loads(re.findall(r"```json\n(.*?)```", instructions, re.S)[0])
+        self.assertEqual(set(embedded_cfg), {"dispatcher_agent", "control_issue", "merge_policy"})
         self.assertEqual(embedded_cfg["dispatcher_agent"], "dispatch")
         self.assertEqual(embedded_cfg["control_issue"], "control")
         py_dispatch = (setup.ROOT / "scripts/native_dispatch.py").read_text(encoding="utf-8")

@@ -25,8 +25,8 @@ class Cleanup(unittest.TestCase):
         self.addCleanup(profile.set, None)
         self.root = Path(tmp.name).resolve()
         self.repo = self.root / "repo"
-        setup.git(setup.ROOT, "clone", "--no-local", "--depth", "1",
-                  setup.git(setup.ROOT, "rev-parse", "--show-toplevel"), str(self.repo))
+        from repo_fixture import clone_fixture
+        clone_fixture(self.repo)
         self.home = self.root / "controller" / ".multica" / "cache" / "test"
         args = argparse.Namespace(repo_dir=self.repo, state_dir=self.home, workspace="ws", project="p",
                                   member="alice", tech_lead="lead", branch=setup.git(self.repo, "branch", "--show-current"),

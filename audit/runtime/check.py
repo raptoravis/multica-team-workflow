@@ -84,7 +84,9 @@ HEALTHY = dict(
 
 def prepare(tmp, key):
     case = fx.NativeVerifyTests()
-    io = fx.FakeVerifyIO(tmp)
+    work = Path(tmp) / "work"
+    work.mkdir()
+    io = fx.FakeVerifyIO(work)
     step = {"b": "deliver", "c": "stage-2", "e": "stage-2", "n": "stage-2"}.get(
         key, "stage-1"
     )
@@ -113,7 +115,8 @@ def prepare(tmp, key):
     if key == "q":
         kw = dict(labels=("mtw:type:optimization", fx.QA_BUG_SOURCE_LABEL, stage))
     claim, meta = case._seed_issue(io, stage=stage, ticket=ticket, **kw)
-    claim.update(delivery_mode="precommit-v2", workspace_mode="issue-shared")
+    claim.update(delivery_mode="precommit-v2", workspace_mode="issue-shared", run_id="audit-run")
+    io.runs[fx.ISSUE_ID].append(dict(id="audit-run", agent_id=fx.VER_ID, status="running"))
     if key == "f":
         # A valid reserved slot does not force use of it when the claim requests manual merge.
         claim.update(base=BASE, merge_policy="manual")
@@ -158,6 +161,7 @@ def prepare(tmp, key):
 def exercise(key, ops):
     with tempfile.TemporaryDirectory() as tmp:
         verifier, io, ticket = prepare(tmp, key)
+        verifier.runtime_home = Path(tmp).resolve()
         spec = Path(tmp) / "checks.json"
         write(
             spec,
@@ -171,6 +175,11 @@ def exercise(key, ops):
             ),
         )
         seen = []
+        if key == "q":
+            # cases.json starts q AFTER successful preflight, scoped checks and focus.
+            assert verifier.preflight()["outcome"] == "ready"
+            assert verifier.run_checks(checks_file=spec, evidence_dir=Path(tmp) / "logs",
+                                       scope_by_diff=True)["ok"]
         if key == "e":
             assert verifier.stage2_plan()["targets"] == [M]
         for op in ops:

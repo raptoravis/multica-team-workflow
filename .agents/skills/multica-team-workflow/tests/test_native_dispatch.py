@@ -921,7 +921,7 @@ class NativeDispatchTests(unittest.TestCase):
         report = nd.NativeDispatcher(cfg, mode="dev", io=io).run()
         self.assertEqual(report["exit_reason"], "completed")
         self.assertEqual(report["ci"]["failed_runs"], [])
-        self.assertEqual(sum(c[:2] == ("agent", "list") for c in io.calls), 1)
+        self.assertEqual(sum(c[:2] == ("agent", "list") for c in io.calls), 0)
         self.assertEqual(sum(c[:2] == ("issue", "list") for c in io.calls), 1)
         meta = io.issues["ctrl-1"]["metadata"]
         self.assertIn("mtw_native_ci_heartbeat", meta)
@@ -947,6 +947,7 @@ class NativeDispatchTests(unittest.TestCase):
                 repository=repo, head_repository=repo)]},
             ("run", "view", "55"): {"jobs": [dict(databaseId=42, name="pytest", conclusion="failure")]},
         }
+        io.ap_runs["ap-dev"][0].update(task_id="dispatch-1", status="running", created_at=io.now().isoformat())
         report = nd.NativeDispatcher(cfg, mode="dev", io=io, task_id="dispatch-1").run()
         issue = io.issues[report["ci"]["created_issue"]]
         self.assertEqual(report["dispatched"], 1)
@@ -955,6 +956,7 @@ class NativeDispatchTests(unittest.TestCase):
         self.assertEqual(origin["ci_autopilot_id"], "ap-dev")
         self.assertEqual(origin["dispatch_run_id"], "dispatch-1")
         self.assertEqual(json.loads(issue["metadata"]["mtw_native_claim"])["ci_origin_key"], SHA_TIP)
+        io.ap_runs["ap-dev"][0]["status"] = "completed"
         io.now_dt += timedelta(minutes=20)
         self.assertEqual(nd.NativeDispatcher(cfg, mode="dev", io=io).run()["ci"]["deduped"], 1)
         self.assertEqual(sum(a[:2] == ("issue", "create") for a in io.calls), 1)

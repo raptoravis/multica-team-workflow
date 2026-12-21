@@ -24,7 +24,65 @@ def execution_history(api, rule_id):
     raise ValueError("Incomplete or inconsistent native execution history after 3 retries")
 
 
-def _history_snapshot(api, rule_id):
+def dispatch_history(api, rule_id, home, now):
+    """Use a confirmed terminal suffix only for dispatch. Audits always read all pages."""
+    from check_runtime import digest, _atomic
+    from native_health import run_time
+
+    cache = home / ("dispatch-history-" + digest(rule_id) + ".json")
+    if cache.resolve() != cache:
+        return execution_history(api, rule_id)
+    try:
+        saved = load(cache)
+        if (saved["rule"] != rule_id or saved["version"] != 1
+                or not 0 <= now.timestamp() - saved["at"] < 3600
+                or type(saved["tail"]) is not int or saved["tail"] <= 0
+                or len(saved["boundary"]) != 8):
+            saved = None
+    except (KeyError, TypeError, ValueError, OSError):
+        saved = None
+    if saved:
+        def reached(rows, total):
+            # Offset changes must agree with the anchor and the known suffix length.
+            end = total - saved["tail"]
+            return (8 <= end <= len(rows)
+                    and [[r["id"], r.get("status"), r.get("created_at")] for r in rows[end-8:end]]
+                    == saved["boundary"])
+        rows = _history_snapshot(api, rule_id, reached)
+        if rows is not None:
+            return rows
+        for _ in range(HISTORY_RETRIES):
+            rows = _history_snapshot(api, rule_id)
+            if rows is not None:
+                return rows
+        raise ValueError("Incomplete or inconsistent native execution history after 3 retries")
+
+    rows = execution_history(api, rule_id)
+    if len(rows) <= 100:
+        return rows
+    times = [run_time(r) for r in rows]
+    if times != sorted(times, reverse=True):
+        return rows
+    # Always reread every outstanding Run, and at least one success strictly newer
+    # than all skipped failures. Ties must remain visible to quota protection.
+    start = max((i + 1 for i, r in enumerate(rows) if r.get("status") not in TERMINAL), default=0)
+    success = next((i for i, r in enumerate(rows) if r.get("status") == "completed"), None)
+    if success is None:
+        return rows
+    end = max(start + 8, success + 8)
+    while end < len(rows) and times[end] >= times[success]:
+        end += 1
+    if end < len(rows):
+        boundary = [[r["id"], r["status"], r["created_at"]] for r in rows[end-8:end]]
+        try:
+            _atomic(cache, dict(rule=rule_id, version=1, at=now.timestamp(), boundary=boundary,
+                                tail=len(rows)-end))
+        except OSError:
+            pass  # Optional acceleration only.
+    return rows
+
+
+def _history_snapshot(api, rule_id, reached=None):
     rows = []
     seen = set()
     total = None
@@ -48,6 +106,8 @@ def _history_snapshot(api, rule_id):
                 return None
             seen.add(row["id"])
             rows.append(row)
+        if reached and reached(rows, total):
+            break
     return rows
 
 

@@ -31,7 +31,7 @@ class AutomaticProgress(unittest.TestCase):
     def test_worker_wakes_only_the_correct_lane(self):
         for role, name in (("dev", "fixer"), ("review", "reviewer"), ("qa", "runner")):
             body = instructions.worker_template(f"multica-{role}bot-{name}", role)
-            self.assertIn("dispatch_runtime.py", body)
+            self.assertEqual(body.count("dispatch_runtime.py"), 1)
         io = qa.catalog([qa.path()])
         self.runner(io, "qa").run()
         item, = qa.sessions(io)

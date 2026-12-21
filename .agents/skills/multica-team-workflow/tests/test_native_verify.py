@@ -294,6 +294,11 @@ class FakeVerifyIO:
 
 
 class NativeVerifyTests(unittest.TestCase):
+    def setUp(self):
+        root = tempfile.TemporaryDirectory()
+        self.addCleanup(root.cleanup)
+        self.enterContext(patch("verification_receipt.Path.home", return_value=Path(root.name).resolve()))
+
     def test_unknown_reserved_labels_block_verification(self):
         with tempfile.TemporaryDirectory() as tmp:
             verifier = self._make_verifier(FakeVerifyIO(tmp))
@@ -704,6 +709,14 @@ class NativeVerifyTests(unittest.TestCase):
             self.assertEqual(io.gh_state["merged_calls"], [])
             self.assertEqual(io.issues[ISSUE_ID]["metadata"]["mtw_result"], f"{ticket}:human")
 
+    def check_merged(self, io, meta, tmp):
+        spec = Path(tmp) / "checks.json"
+        spec.write_text(json.dumps(dict(executor="host", commands=[["pytest"]])))
+        io.git_state.update(branch="", head=SHA_MERGED, tree=SHA_MERGED_TREE, head_tree=SHA_MERGED_TREE)
+        io.runs[ISSUE_ID].append(dict(id="run", status="running", agent_id=VER_ID))
+        meta["mtw_native_claim"] = json.dumps(dict(json.loads(meta["mtw_native_claim"]), run_id="run"))
+        self.assertTrue(self._make_verifier(io).run_checks(checks_file=spec, evidence_dir=tmp)["ok"])
+
     def test_stage2_accepts_legacy_published_chain_only_after_merge(self):
         with tempfile.TemporaryDirectory() as tmp:
             io = FakeVerifyIO(tmp)
@@ -723,6 +736,7 @@ class NativeVerifyTests(unittest.TestCase):
             plan = self._make_verifier(io).stage2_plan()
             self.assertEqual(plan["outcome"], "ready")
             self.assertEqual(plan["targets"], [SHA_MERGED])
+            self.check_merged(io, io.issues[ISSUE_ID]["metadata"], tmp)
             self.assertEqual(self._make_verifier(io).finalize(tested_shas=SHA_MERGED)["outcome"], "passed")
 
     def test_stage2_plan_and_finalize_skip_tip_when_only_mtw_metadata_changed(self):
@@ -745,6 +759,7 @@ class NativeVerifyTests(unittest.TestCase):
             self.assertEqual(plan["outcome"], "ready")
             self.assertTrue(plan["metadata_only_drift"])
             self.assertEqual(plan["targets"], [SHA_MERGED])
+            self.check_merged(io, io.issues[ISSUE_ID]["metadata"], tmp)
 
             fin = self._make_verifier(io).finalize(tested_shas=SHA_MERGED)
             self.assertEqual(fin["outcome"], "passed")

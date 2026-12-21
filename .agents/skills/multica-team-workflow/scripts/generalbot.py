@@ -247,6 +247,33 @@ def report(state, data, mode, now, issue=None, offset=0):
                 matched=len(records), offset=offset, records=records[offset:offset+PAGE])
 
 
+def _scheduled_task(state, agent, run, api):
+    """Recover a missing task ID only in the daemon workdir of the exact live task."""
+    directory = Path(os.environ.get("MULTICA_TASK_WORK_DIR") or Path.cwd())
+    marker = directory / ".multica" / "daemon_task_context.json"
+    if (not directory.is_absolute() or marker.resolve() != marker or not marker.is_file()
+            or os.environ.get("MULTICA_WORKSPACE_ID", state["workspace"]) != state["workspace"]
+            or os.environ.get("MULTICA_AGENT_ID", agent) != agent):
+        return False
+    context = load(marker)
+    if (not isinstance(context, dict) or context.get("managed_by") != "multica-daemon-task"
+            or context.get("agent_id") != agent):
+        return False
+    nodes = [n for n in state.get("agents", []) if n.get("role") == "Generalbot"]
+    if len(nodes) != 1 or nodes[0].get("agent_id") != agent:
+        return False
+    runtime = state.get("bindings", {}).get(nodes[0].get("agent_name"))
+    active = [t for t in api("agent", "tasks", agent, "--limit", "20") if t.get("status") == "running"]
+    if not runtime or len(active) != 1:
+        return False
+    task = active[0]
+    return (task.get("workspace_id") == state["workspace"] and task.get("agent_id") == agent
+            and task.get("runtime_id") == runtime and task.get("kind") == "autopilot"
+            and task.get("work_dir") and Path(task["work_dir"]) == directory
+            and run.get("id") and task.get("autopilot_run_id") == run["id"]
+            and task.get("id") == run["task_id"])
+
+
 def authorize(state, mode, api):
     lane = "general_" + mode
     spec = rule_specs(state).get(lane)
@@ -260,10 +287,17 @@ def authorize(state, mode, api):
         from native_autopilots import validate_schedule
         validate_schedule(detail.get("triggers"), spec)
     runs = api("autopilot", "runs", rid, "--limit", "5")["runs"]
-    if (not general_rule_matches(state, lane, rule) or rule["status"] != "active"
-            or not any(r["autopilot_id"] == rid and r["source"] == source and r["status"] == "running"
-                       and r.get("task_id") and r["task_id"] == os.getenv("MULTICA_TASK_ID") for r in runs)):
+    live = [r for r in runs if r.get("status") == "running"]
+    if (not general_rule_matches(state, lane, rule) or rule["status"] != "active" or len(live) != 1
+            or live[0].get("autopilot_id") != rid or live[0].get("source") != source
+            or not live[0].get("task_id")):
         raise ValueError("未核实 Generalbot 自动化运行身份")
+    task_id = os.getenv("MULTICA_TASK_ID")
+    if task_id:
+        if live[0]["task_id"] != task_id:
+            raise ValueError("Generalbot 任务 ID 不匹配")
+    elif not _scheduled_task(state, rule["assignee_id"], live[0], api):
+        raise ValueError("Generalbot 任务目录或在途记录未核实")
 
 
 def notify(home, state, result, api, now):
@@ -441,7 +475,12 @@ def run(home, state, api, mode, now, issue=None, offset=0, *, record=False, push
         result["notification"] = notify(home, state, result, api, now)
     if record and result.get("notification") in (None, "quiet", "sent", "skipped_dedupe"):
         authorize(state, mode, api)
-        followup.store_history(home, state, history)
+        try:
+            followup.store_history(home, state, history)
+            result["recorded"] = True
+        except PermissionError:
+            result["recorded"] = False
+            result["summary"].append("巡检历史未保存，请检查 Generalbot 专用记录目录的写入权限")
     return result
 
 

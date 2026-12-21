@@ -136,12 +136,14 @@ def render_dispatch(config, name, native_config, *, scripts_dir=None, config_fil
     content = template("multica-dispatchbot-coordinator")
     if config.get("general_enabled"):
         content = content.replace("__IDENTITY__", CAPACITY_MARKER + "\n__IDENTITY__")
+    identity = {k: native_config[k] for k in ("dispatcher_agent", "control_issue", "merge_policy")
+                if k in native_config}
     values = dict(NODE=name, WORKSPACE=config["workspace"], PROJECT=config["project"], BRANCH=config["branch"],
                   REPOSITORY=config.get("repository", ""),
                   TECH_LEAD=config["tech_lead"],
                   SCRIPTS=str(scripts_dir or (ROOT / "scripts")),
                   DISPATCH_CONFIG=str(config_file or "<DISPATCH_CONFIG>"),
-                  SCOPE=scope_digest(config), CONFIG=json.dumps(native_config, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
+                  SCOPE=scope_digest(config), CONFIG=json.dumps(identity, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
     content = render(content, values)
     return content + "\n" + scope_marker(config, name, "dispatch") + "\n"
 
@@ -638,7 +640,7 @@ def provision_native(team, home, user, *, member, rows=None, runtime_loader=None
           "Verify 授权", [(workers[i]["name"], ci_workers.get(i, "deny")) for i in team["verify"]])
     embedded = {k:scope[k] for k in ("workspace", "project", "repository", "branch", "tech_lead", "merge_policy")}
     embedded.update(**ci, protocol=PROTOCOL, native_scope=scope_digest(scope), control_issue=control,
-                    workspace_mode="issue-shared", ci_workers=ci_workers,
+                    workspace_mode="issue-shared", ci_workers=ci_workers, qa_deploy_precheck=True,
                     dispatcher_agent=node.get("agent_id", "PENDING_DISPATCH_ID"),
                     qa_bug_source_label=QA_BUG_SOURCE_LABEL,
                     issue_bug_source_label=ISSUE_BUG_SOURCE_LABEL,
@@ -810,7 +812,7 @@ def provision_native(team, home, user, *, member, rows=None, runtime_loader=None
     save(dispatch_config_path, embedded)
     final = render_dispatch(scope, name, embedded, scripts_dir=scripts_dir, config_file=dispatch_config_path)
     Path(node["instructions"]).write_text(final, encoding="utf-8")
-    # The final instructions embed the real ID and the server control Issue, not a local file path.
+    # Keep runtime identity and merge policy visible in the remote contract.
     if final != instructions:
         register(dict(registration, agents=[node]), registration["bindings"], True, **dict(kwargs, renames={}))
     # Workers on other machines recheck this against their CI ticket before merging.

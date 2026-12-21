@@ -307,6 +307,7 @@ class NativeDispatcher:
         self._trial_assignments = {}
         self.io = io or DispatcherIO()
         self.task_id = task_id
+        self.require_live_trigger = False
         self.dry_run = dry_run
         self.notifier = notifier
         self.workspace = config["workspace"]
@@ -763,7 +764,9 @@ class NativeDispatcher:
             raise RuntimeError("Incomplete autopilot list")
         specs = rule_specs(self.config)
         found = {}
-        for lane in ("dev", "qa"):
+        from multica_api import parallel_reads
+        selected = {}
+        for lane in ("dev", "qa", "scan", "test"):
             spec = specs[lane]
             prefix = spec["prompt"].split(" ", 1)[0] + " "
             matches = [
@@ -771,58 +774,27 @@ class NativeDispatcher:
                 if r.get("project_id") == self.project
                 and (r.get("description") or "").startswith(prefix)
             ]
+            if lane in ("scan", "test") and not matches:
+                continue
             if len(matches) != 1:
                 raise ValueError(f"Expected unique {lane} autopilot, found {len(matches)}")
             rule = matches[0]
-            if (
-                rule.get("workspace_id") != self.workspace
-                or rule.get("execution_mode") != "run_only"
-                or rule.get("assignee_id") != self.dispatcher_id
-                or rule.get("description") != spec["prompt"]
-            ):
+            if (rule.get("workspace_id") != self.workspace or rule.get("execution_mode") != "run_only"
+                    or (lane in ("dev", "qa") and rule.get("assignee_id") != self.dispatcher_id)
+                    or rule.get("description") != spec["prompt"]):
                 raise ValueError(f"Autopilot {lane} identity mismatch")
-            detail = self.io.cli("autopilot", "get", rule["id"])
-            found[lane] = detail["autopilot"]
-        scan_spec = specs["scan"]
-        scan_prefix = scan_spec["prompt"].split(" ", 1)[0] + " "
-        scan_matches = [
-            r for r in rules
-            if r.get("project_id") == self.project
-            and (r.get("description") or "").startswith(scan_prefix)
-        ]
-        if len(scan_matches) > 1:
-            raise ValueError(f"Expected unique scan autopilot, found {len(scan_matches)}")
-        if len(scan_matches) == 1:
-            rule = scan_matches[0]
-            if (
-                rule.get("workspace_id") != self.workspace
-                or rule.get("execution_mode") != "run_only"
-                or rule.get("description") != scan_spec["prompt"]
-            ):
-                raise ValueError("Autopilot scan identity mismatch")
-            self._scan_autopilot = self.io.cli("autopilot", "get", rule["id"])["autopilot"]
-        else:
-            self._scan_autopilot = None
-        test_spec = specs["test"]
-        test_prefix = test_spec["prompt"].split(" ", 1)[0] + " "
-        test_matches = [
-            r for r in rules
-            if r.get("project_id") == self.project
-            and (r.get("description") or "").startswith(test_prefix)
-        ]
-        if len(test_matches) > 1:
-            raise ValueError(f"Expected unique test autopilot, found {len(test_matches)}")
-        if len(test_matches) == 1:
-            rule = test_matches[0]
-            if (
-                rule.get("workspace_id") != self.workspace
-                or rule.get("execution_mode") != "run_only"
-                or rule.get("description") != test_spec["prompt"]
-            ):
-                raise ValueError("Autopilot test identity mismatch")
-            self._test_autopilot = self.io.cli("autopilot", "get", rule["id"])["autopilot"]
-        else:
-            self._test_autopilot = None
+            selected[lane] = rule
+
+        def detail(rule):
+            current = self.io.cli("autopilot", "get", rule["id"])["autopilot"]
+            if any(current.get(k) != rule.get(k) for k in (
+                    "id", "workspace_id", "project_id", "description", "execution_mode", "assignee_id")):
+                raise ValueError("Autopilot identity changed")
+            return current
+
+        found = parallel_reads({lane: lambda r=rule: detail(r) for lane, rule in selected.items()})
+        self._scan_autopilot = found.pop("scan", None)
+        self._test_autopilot = found.pop("test", None)
         self._autopilots = found
         return found
 
@@ -915,8 +887,10 @@ class NativeDispatcher:
         lane_runs = {}
         if self.runtime_home:
             from dispatch_runtime import parallel_reads
+            from native_autopilots import dispatch_history
             lane_runs = parallel_reads({
-                lane: lambda ap=ap: execution_history(self.io.cli, ap["id"])
+                lane: lambda ap=ap: (execution_history(self.io.cli, ap["id"]) if self.dry_run or self.mode == "audit"
+                                     else dispatch_history(self.io.cli, ap["id"], self.runtime_home, now))
                 for lane, ap in found.items()
             })
         for lane, ap in found.items():
@@ -938,6 +912,17 @@ class NativeDispatcher:
 
         if self.mode == "audit":
             return None
+
+        if self.require_live_trigger and not self.task_id:
+            active = [r for r in lane_runs[self.mode] if r.get("status") not in TERMINAL]
+            if len(active) != 1 or active[0].get("status") != "running":
+                return "invalid_trigger"
+            self.task_id = active[0]["id"]
+        if self.task_id:
+            matches = [r for r in lane_runs[self.mode]
+                       if self.task_id in (r.get("task_id"), r.get("id"))]
+            if len(matches) != 1 or matches[0].get("status") != "running":
+                return "invalid_trigger"
 
         if quota_breach or total_pending > DISPATCH_BACKLOG_LIMIT:
             reason = f"quota:{quota_breach}" if quota_breach else f"backlog:{total_pending}"
@@ -966,7 +951,7 @@ class NativeDispatcher:
         active_rows = [r for r in rows if r.get("status") not in TERMINAL]
         current_run = None
         if self.task_id:
-            current_run = next((r for r in rows if r.get("task_id") == self.task_id or r.get("id") == self.task_id), None)
+            current_run = matches[0]
         elif active_rows:
             current_run = active_rows[-1]
         if current_run:
@@ -988,7 +973,8 @@ class NativeDispatcher:
                 "runtimes": lambda: self.io.cli("runtime", "list"),
             })
             agents, runtimes = inventory["agents"], inventory["runtimes"]
-            ids = {w["id"] for members in self.pools.values() for w in members}
+            ids = {w["id"] for role, members in self.pools.items() for w in members
+                   if self.mode == "audit" or (role == "qa") == (self.mode == "qa")}
             occupied_by_agent = parallel_reads({
                 a["id"]: lambda aid=a["id"]: self._agent_active_tasks(aid)
                 for a in agents if a["id"] in ids
@@ -1053,7 +1039,7 @@ class NativeDispatcher:
 
                 occupied = 0
                 if agent and not reasons:
-                    active_tasks = occupied_by_agent[aid] if self.runtime_home else self._agent_active_tasks(aid)
+                    active_tasks = occupied_by_agent.get(aid, []) if self.runtime_home else self._agent_active_tasks(aid)
                     occupied = len({t.get("issue_id") or t.get("id") for t in active_tasks})
 
                 maximum = entry.get("max_concurrent_tasks", 1)
@@ -1356,7 +1342,7 @@ class NativeDispatcher:
         actual_remove = [n for n in remove_labels if n in cur_labels and n not in add_labels]
         if self.runtime_home and extra_meta:
             extra_meta = {key: value for key, value in extra_meta.items() if meta.get(key) != value}
-        if self.mode == "dev" and not self.dry_run:
+        if not self.dry_run:
             # Prepared marker, consumption and cleanup plus the conditional writes below.
             required = (
                 3 + len(actual_add) + len(actual_remove) + len(extra_meta or {})
@@ -1578,6 +1564,8 @@ class NativeDispatcher:
             role=role,
             since=now_ts,
             prior_run_ids=prior_runs,
+            original_status=fresh["status"],
+            previous_ticket=issue_meta(fresh).get("mtw_ticket"),
             run_id=None,
             state="prepared",
             misses=0,
@@ -1614,7 +1602,7 @@ class NativeDispatcher:
         if not self.dry_run:
             # Reserve room for update, claim, ticket, optional status, assign and run ID.
             required = 5 + int(fresh.get("status") != target_status)
-            if self.mode == "dev" and self.writes + required > self.write_limit:
+            if self.writes + required > self.write_limit:
                 if self.runtime_home:
                     self._note("wait_write_budget", issue=item["id"], required=required,
                                remaining=self.write_limit - self.writes)
@@ -1641,6 +1629,90 @@ class NativeDispatcher:
                 claim["state"] = "assigned"
                 self._set_meta(item["id"], "mtw_native_claim", compact_json(claim))
         self._note("dispatched", issue=item.get("identifier", item["id"]), role=role, agent=worker["name"], ticket=ticket)
+        return True
+
+    def _recover_unassigned(self, item):
+        """Retire an interrupted assignment only after repeated evidence that it never started."""
+        meta = issue_meta(item)
+        claim = parse_json_str(meta.get("mtw_native_claim"))
+        if not isinstance(claim, dict) or claim.get("state") != "prepared" or item.get("assignee_id"):
+            return False
+        ticket = claim.get("ticket")
+        if not ticket or ticket == meta.get("mtw_consumed"):
+            return False
+        iid = item["id"]
+        if self.dry_run or self._check_control_safe_for_write() or self._maintenance:
+            return True
+        parsed = parse_ticket(ticket)
+        prior = claim.get("prior_run_ids")
+        role = claim.get("role")
+        labels = issue_labels(item)
+        expected_stage = claim.get("stage")
+        if (not parsed or parsed["role"] != role or parsed["agent"] != claim.get("agent")
+                or item.get("status") not in {"backlog", "todo", "in_progress", "in_review"}
+                or not any(w["id"] == claim["agent"] for w in self.pools.get(role, []))
+                or (labels & STAGE_LABELS) != ({expected_stage} if expected_stage else set())
+                or (role in ("qa", "dev") and (expected_stage or item["status"] == "in_review"))
+                or (role not in ("qa", "dev") and not expected_stage)
+                or (expected_stage and claim.get("input") != meta.get(POLICY["stage_inputs"].get(expected_stage)))
+                or parsed["since"] != claim.get("since") or claim.get("run_id")
+                or not isinstance(prior, list) or not all(isinstance(x, str) for x in prior)
+                or role not in (("qa",) if self.mode == "qa" else ("dev", "review", "verify", "deliver"))
+                or meta.get("mtw_ticket") not in (ticket, claim.get("previous_ticket"))
+                or meta.get("mtw_native_scope") != self.scope or meta.get("mtw_native_handoff")
+                or str(meta.get("mtw_result", "")).startswith(ticket + ":")
+                or labels & self.excluded_labels or labels & {NEED_HUMAN_LABEL, PR_MERGE_STAGE, "mtw:verify:ci"}
+                or item.get("blocked_count") or self._issue_runs(iid, active=True)):
+            self._block(iid, "uncertain_assignment")
+            return True
+        history = self._issue_runs(iid)
+        if (any(r.get("status") not in RUN_TERMINAL for r in history)
+                or {r.get("id") for r in history} != set(prior)):
+            self._blocked_handoff(item, "uncertain_assignment")
+            return True
+        fresh = self._get_issue(iid)
+        if (fresh.get("assignee_id") or fresh.get("blocked_count") or issue_meta(fresh) != meta
+                or issue_labels(fresh) != labels or fresh.get("status") != item.get("status")
+                or fresh.get("project_id") != self.project or fresh.get("description") != item.get("description")):
+            return True
+        misses = int(claim.get("misses", 0)) + 1
+        if (self.io.now().timestamp() - claim["since"] < POLICY["claim_grace_seconds"]
+                or misses < POLICY["claim_absence_reads"]):
+            self._set_meta(iid, "mtw_native_claim", compact_json(dict(claim, misses=misses)))
+            self.report["waiting"] += 1
+            return True
+        if self.writes + 4 > self.write_limit:
+            raise WriteBudgetExhausted("Insufficient write budget for claim recovery")
+        retired = parse_json_str(meta.get("mtw_native_superseded")) or []
+        if not isinstance(retired, list) or any(not isinstance(r, dict) for r in retired):
+            self._blocked_handoff(item, "invalid_superseded_history")
+            return True
+        if not any(r.get("ticket") == ticket for r in retired):
+            if len(retired) >= POLICY["uncertain_claim_budget"]:
+                self._escalate_human(item, "uncertain_claim_budget_exceeded")
+                return True
+            retired.append({k: claim.get(k) for k in ("ticket", "agent", "role", "since", "run_id")})
+            self._set_meta(iid, "mtw_native_superseded", compact_json(retired))
+        def unchanged(status):
+            if self._check_control_safe_for_write() or self._maintenance or self._issue_runs(iid, active=True):
+                return False
+            current = self._get_issue(iid)
+            return (not current.get("assignee_id") and not current.get("blocked_count")
+                    and current.get("status") == status and current.get("project_id") == self.project
+                    and current.get("description") == item.get("description") and issue_labels(current) == labels
+                    and issue_meta(current) == dict(meta, mtw_native_superseded=compact_json(retired))
+                    and {r.get("id") for r in self._issue_runs(iid)} == set(prior))
+
+        if not unchanged(item["status"]):
+            return True
+        if item["status"] == "in_progress" and role in ("qa", "dev"):
+            original = claim.get("original_status", "todo")
+            restored = "backlog" if original == "backlog" and role == "dev" else "todo"
+            self._set_status(iid, restored)
+            if not unchanged(restored):
+                return True
+        self._delete_meta(iid, "mtw_native_claim")
+        self._note("recovered_assignment", issue=iid)
         return True
 
     def _recover_or_wait_claim(self, item, claim):
@@ -2695,6 +2767,8 @@ class NativeDispatcher:
         # Phase 1: process active / terminal owned claims first
         unassigned = []
         for item in dev_items:
+            if self._recover_unassigned(item):
+                continue
             meta = issue_meta(item)
             if self._needs_handoff_recovery(meta):
                 ready = self._resume_consumed_handoff(item)
@@ -3410,8 +3484,16 @@ class NativeDispatcher:
                     self._delete_meta(self.control_id, "mtw_native_qa_session")
                     self._note("recovered_qa_session", issue=iid)
                     return True
-            if isinstance(claim, dict) and claim.get("state") == "prepared" and item.get("assignee_id"):
-                return False  # The ordinary claim recovery will bind the Run.
+            if isinstance(claim, dict) and claim.get("state") == "prepared":
+                return False  # The ordinary claim recovery will bind or retire this ticket.
+            retired = parse_json_str(meta.get("mtw_native_superseded"))
+            if (isinstance(retired, list) and retired and not claim and item.get("status") == "todo"
+                    and not item.get("assignee_id") and not item.get("blocked_count")
+                    and issue_labels(item) == {QA_SESSION_LABEL} and meta.get("mtw_native_scope") == self.scope
+                    and not self._issue_runs(iid) and not self._maintenance and not self.dry_run
+                    and not self._check_control_safe_for_write() and self._control_meta.get("mtw_native_qa_session") == raw):
+                self._delete_meta(self.control_id, "mtw_native_qa_session")
+                return True
             self._block(iid, "unfinished_qa_session_creation")
             self._notify_system_block(iid, "unfinished_qa_session_creation", issue=item)
             return False
@@ -3424,6 +3506,16 @@ class NativeDispatcher:
         rec["misses"] = misses
         self._set_meta(self.control_id, "mtw_native_qa_session", compact_json(rec))
         return False
+
+    def _verified_deployment(self, tip):
+        from testbot_deploy import deployment, github_version
+        try:
+            live = github_version(deployment(), tip, lambda path: self._read_github("api", f"repos/{self.repo}/{path}"))
+            if live != tip:
+                self._note("catalog_only", tip=tip, deployed=live)
+            return live
+        except (OSError, ValueError, GitHubReadUnavailable, AttributeError):
+            return None
 
     def _qa_deploy_runs(self, tip):
         url = f"repos/{self.repo}/actions/runs?branch={quote(self.branch, safe='')}&head_sha={tip}&per_page=20"
@@ -3457,6 +3549,8 @@ class NativeDispatcher:
         deploy_unavailable = False
         active_qa_count = 0
         for item in qa_items:
+            if self._recover_unassigned(item):
+                continue
             meta = issue_meta(item)
             if self._needs_handoff_recovery(meta):
                 self._resume_consumed_handoff(item)
@@ -3563,18 +3657,33 @@ class NativeDispatcher:
 
         # Phase 2: resume awaiting_deploy QA sessions if deploy workflow settled
         deploy_running = False
+        check_live = (self.config.get("qa_deploy_precheck") is True
+                      and (self.repository, self.branch) == qa_paths.DOKI)
+        live = None
+        if check_live and not deploy_unavailable and (deploy_waiting or self._select_worker("qa")):
+            try:
+                deploy_tip = deploy_tip or self._gh_branch_tip()
+                live = self._verified_deployment(deploy_tip)
+            except GitHubReadUnavailable:
+                deploy_unavailable = True
+            if not live:
+                self._note("wait_deployment", tip=deploy_tip)
+                self.report["deployment_wait"] = deploy_tip or "unavailable"
         if deploy_waiting:
             if not deploy_unavailable:
                 try:
                     deploy_tip = deploy_tip or self._gh_branch_tip()
-                    deploy_runs = self._qa_deploy_runs(deploy_tip)
+                    # A verified catalog-only tip has no required deployment run of its own.
+                    deploy_runs = [] if live and live != deploy_tip else self._qa_deploy_runs(deploy_tip)
                 except GitHubReadUnavailable:
                     deploy_unavailable = True
             if deploy_unavailable:
                 for item in deploy_waiting:
                     self._block(item["id"], "github_read_unavailable")
                     self.report["waiting"] += 1
-            elif any(r.get("status") != "completed" for r in deploy_runs):
+            elif any(r.get("status") != "completed" for r in deploy_runs) or (
+                    not any(r.get("conclusion") in ("failure", "cancelled", "timed_out") for r in deploy_runs)
+                    and ((check_live and not live) or (not check_live and not deploy_runs))):
                 deploy_running = True
                 for item in deploy_waiting:
                     now_ts = int(self.io.now().timestamp())
@@ -3587,6 +3696,7 @@ class NativeDispatcher:
                     else:
                         self.report["waiting"] += 1
             elif any(r.get("conclusion") in ("failure", "cancelled", "timed_out") for r in deploy_runs):
+                deploy_running = True
                 for item in deploy_waiting:
                     self._escalate_human(item, "deploy_workflow_failed")
             else:
@@ -3598,6 +3708,9 @@ class NativeDispatcher:
         for item in unassigned_todo:
             self.report["eligible"] += 1
             is_refactor = _is_refactor_qa_session(item)
+            if check_live and not is_refactor and (not live or deploy_running or deploy_unavailable):
+                self.report["waiting"] += 1
+                continue
             try:
                 path = qa_paths.read_marker(item)
             except ValueError:
@@ -3628,7 +3741,7 @@ class NativeDispatcher:
             active_qa_count += 1
 
         # Phase 4: create new QA sessions up to remaining QA capacity & write budget
-        if not creation_clear or deploy_running or deploy_unavailable:
+        if not creation_clear or deploy_unavailable or (deploy_running and not check_live):
             return
         open_findings = sum(
             1 for i in open_issues
@@ -3640,7 +3753,7 @@ class NativeDispatcher:
             return
 
         all_issues = None
-        tip = None
+        tip = deploy_tip
         while (self.write_limit - self.writes) >= 12:
             any_qa = self._select_worker("qa")
             if not any_qa:
@@ -3665,6 +3778,8 @@ class NativeDispatcher:
                 title = multica_api.issue_title(f"refactor:{target['target_id']}", "qa")
                 desc = self._build_refactor_session_description(nonce, tip, target)
             else:
+                if check_live and (not live or deploy_running):
+                    break
                 target = self._select_next_qa_target(tip, all_issues)
                 if not target:
                     break
@@ -3836,6 +3951,8 @@ class NativeDispatcher:
         if not code_failures:
             return
 
+        if not self._pool_status:
+            self._inspect_pools()
         # Verify same-daemon CI-capable Dev + Review + Verify exist
         def ci_dev_ok(w):
             if not w["has_branch_ci"] or self.ci_workers.get(w["id"]) != "dev":
@@ -3933,6 +4050,7 @@ class NativeDispatcher:
             self._set_meta(self.control_id, "mtw_native_ci_health", compact_json(ci), count_budget=False)
             self._set_meta(self.control_id, "mtw_native_ci_heartbeat", ci["utc"], count_budget=False)
         if self.mode == "qa":
+            health["deployment_wait"] = self.report.get("deployment_wait")
             health["qa_waits"] = {k: len(v) for k, v in self.report.get("qa_waits", {}).items()}
             gaps = self.report.get("qa_gaps", {})
             health.update(qa_gap_count=len(gaps), qa_gaps=dict(list(gaps.items())[:10]))
@@ -3987,10 +4105,12 @@ class NativeDispatcher:
                 return self.report
 
             try:
-                self._inspect_pools()
                 if self.mode == "dev":
                     self._check_branch_ci()
                 open_issues = self._list_issues(include_closed=False)
+                if not self._pool_status and (self.mode == "qa" or any(
+                        self._is_dev_lane_issue(i) or issue_meta(i).get(NOTICE_KEY) for i in open_issues)):
+                    self._inspect_pools()
                 if self.mode == "dev":
                     self._retry_interventions(open_issues)
                     self._run_dev_lane(open_issues)
@@ -4111,6 +4231,10 @@ def _run_dispatch(args):
     config = load_dispatch_config(args)
     if args.trigger:
         args.mode = dispatch_mode(*args.trigger, config["native_scope"])
+        task = os.environ.get("MULTICA_TASK_ID")
+        if task and args.task_id and args.task_id != task:
+            raise ValueError("Dispatch task identity changed")
+        args.task_id = task or args.task_id
     io = DispatcherIO()
     notifier = None
     notifier_error = None
@@ -4128,6 +4252,7 @@ def _run_dispatch(args):
         notifier = None
         notifier_error = _failure_reason(exc)
     dispatcher = NativeDispatcher(config, mode=args.mode, io=io, task_id=args.task_id, dry_run=args.dry_run, notifier=notifier)
+    dispatcher.require_live_trigger = bool(args.trigger)
     if Path(__file__).resolve().parents[2].name == "releases":
         from runtime_bundle import installed_home
         dispatcher.runtime_home = installed_home(__file__)
@@ -4138,7 +4263,11 @@ def _run_dispatch(args):
         result = run_exclusive(dispatcher)
     else:
         result = dispatcher.run()
-    print(json.dumps(result, ensure_ascii=False, indent=2))
+    if args.trigger and not args.dry_run and args.mode != "audit":
+        result = {key: result.get(key) for key in ("mode", "deployment_wait", "exit_reason", "scanned", "dispatched",
+                                                "handoffs", "waiting", "closed", "writes", "blocked")}
+        result["blocked"] = (result["blocked"] or [])[:5]
+    print(json.dumps(result, ensure_ascii=False, separators=(",", ":")))
     return 0
 
 

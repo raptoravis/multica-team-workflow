@@ -104,6 +104,59 @@ class GeneralbotTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             gb.project_issues(self.state, read)
 
+    def test_record_permissions_are_limited_to_isolated_history(self):
+        import provision
+        with tempfile.TemporaryDirectory() as tmp, patch.object(provision, "platform", "win32"):
+            home = Path(tmp).resolve()
+            node = dict(role="Generalbot", engine="codex", instructions=str(home/"skills/general/SKILL.md"))
+            expected = provision.ISSUEBOT_WINDOWS_ARGS + [
+                "-c", "sandbox_workspace_write.writable_roots=" + json.dumps([(home/"general-records").as_posix()])]
+            old = provision.ISSUEBOT_WINDOWS_ARGS + ["--add-dir", str(home/"general-records")]
+            self.assertEqual(provision.runtime_arguments(node, dict(custom_args=old, runtime_id="rt"), "rt"), expected)
+            self.assertEqual(provision.runtime_arguments(node, None, "rt"), expected)
+            self.assertEqual(provision.runtime_arguments(node, dict(custom_args=expected, runtime_id="rt"), "rt"), expected)
+            self.assertFalse((home/"general-records").exists())
+            legacy = dict(scope=gb.scope_digest(self.state), control=self.state["control_issue"], count=1)
+            (home/"general-history.json").write_text(json.dumps(legacy))
+            self.assertEqual(gb.followup.read_history(home, self.state)["count"], 1)
+            gb.followup.store_history(home, self.state, dict(count=2))
+            self.assertEqual(gb.followup.read_history(home, self.state)["count"], 2)
+            self.assertEqual(json.loads((home/"general-history.json").read_text())["count"], 1)
+
+    def test_missing_task_id_requires_matching_daemon_and_live_task(self):
+        lane = "general_patrol"
+        rule = next(r for r in self.data["rules"]["autopilots"] if r["id"] == lane)
+        node = next(n for n in self.state["agents"] if n["role"] == "Generalbot")
+        node["agent_name"] = "general"
+        self.state["bindings"] = {"general": "rt"}
+        run = dict(id="run", status="running", source="schedule", task_id="task", autopilot_id=lane)
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {}, clear=True):
+            directory = Path(tmp).resolve()
+            os.environ["MULTICA_TASK_WORK_DIR"] = str(directory)
+            task = dict(id="task", status="running", workspace_id="w", agent_id="General", kind="autopilot",
+                        runtime_id="rt", work_dir=str(directory), autopilot_run_id="run")
+            tasks = [task]
+            def api(*args):
+                return {("autopilot", "get"): dict(autopilot=rule), ("autopilot", "runs"): dict(runs=[run]),
+                        ("agent", "tasks"): tasks}[args[:2]]
+            def reject():
+                with self.assertRaises(ValueError):
+                    gb.authorize(self.state, "patrol", api)
+            reject()
+            marker = directory / ".multica" / "daemon_task_context.json"
+            marker.parent.mkdir()
+            marker.write_text(json.dumps(dict(managed_by="multica-daemon-task", agent_id="General")))
+            gb.authorize(self.state, "patrol", api)
+            for field in task:
+                with patch.dict(task, {field: "wrong"}):
+                    reject()
+            with patch.dict(os.environ, MULTICA_TASK_ID="wrong"):
+                reject()
+            with patch.dict(run, source="manual"):
+                reject()
+            tasks.append(dict(task))
+            reject()
+
     def test_no_push_without_live_schedule_and_deduplicate(self):
         def api(*args):
             if args[:2] == ("autopilot", "get"):

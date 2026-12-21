@@ -1,4 +1,5 @@
-"""Pinned, non-billable DokiWorlds dev checks for Testbot publication."""
+"""DokiWorlds dev deployment checks for Dispatch, QA and Testbot."""
+import argparse
 import hashlib
 from http.client import HTTPSConnection, HTTPException
 import json
@@ -70,17 +71,86 @@ def deployment():
         conn.close()
 
 
-def require_version(repo, base, git):
-    if not re.fullmatch("[0-9a-f]{40}", base):
-        raise ValueError("Expected a full target SHA")
-    info = deployment()
+def _version(info, tip):
     commit = info.get("commit") if isinstance(info, dict) else None
-    if (not isinstance(commit, str) or not re.fullmatch("[0-9a-f]{12,40}", commit)
-            or info.get("branch") != "dev" or not base.startswith(commit)
-            or git(repo, "rev-parse", "--disambiguate=" + commit) != base
-            or git(repo, "ls-remote", "--exit-code", "origin", "refs/heads/dev").split() != [base, "refs/heads/dev"]):
-        raise ValueError("Wait for dev deployment: target, live version and origin/dev must match")
+    if (not isinstance(tip, str) or not re.fullmatch("[0-9a-f]{40}", tip)
+            or not isinstance(commit, str) or not re.fullmatch("[0-9a-f]{12,40}", commit)
+            or info.get("branch") != "dev" or info.get("available", True) is not True):
+        raise ValueError("Invalid dev deployment or target")
     return commit
+
+
+def _catalog_path(path):
+    return (isinstance(path, str) and path.startswith(".mtw/features/")
+            and all(part not in ("", ".", "..") for part in path.split("/")))
+
+
+def _catalog_change(row):
+    if not isinstance(row, dict) or not _catalog_path(row.get("filename")):
+        return False
+    if row.get("status") not in ("added", "removed", "modified", "renamed", "changed", "copied"):
+        return False
+    if row["status"] == "renamed" or "previous_filename" in row:
+        return _catalog_path(row.get("previous_filename"))
+    return True
+
+
+def github_version(info, tip, read):
+    """Read-only QA may not fetch. Compare immutable SHAs, including both sides of renames."""
+    commit = _version(info, tip)
+    live = commit if len(commit) == 40 else read("commits/" + commit).get("sha")
+    if not isinstance(live, str) or not re.fullmatch("[0-9a-f]{40}", live) or not live.startswith(commit):
+        raise ValueError("Cannot resolve dev deployment")
+    if live == tip:
+        return live
+    diff = read(f"compare/{live}...{tip}")
+    files = diff.get("files")
+    # GitHub caps comparison results at 300 files. A partial list cannot prove equivalence.
+    if (diff.get("status") != "ahead" or diff.get("merge_base_commit", {}).get("sha") != live
+            or not isinstance(files, list) or not 0 < len(files) < 300 or not all(map(_catalog_change, files))):
+        raise ValueError("Wait for dev deployment: cannot prove a catalog-only change")
+    return live
+
+
+def require_version(repo, base, git):
+    commit = _version(deployment(), base)
+    live = git(repo, "rev-parse", "--disambiguate=" + commit)
+    if not re.fullmatch("[0-9a-f]{40}", live) or not live.startswith(commit):
+        raise ValueError("Cannot resolve dev deployment")
+    if live != base:
+        if git(repo, "--no-replace-objects", "merge-base", live, base) != live:
+            raise ValueError("Deployment is not an ancestor of the target")
+        # Include status so git wrappers stripping whitespace cannot change a leading filename.
+        changes = git(repo, "--no-replace-objects", "diff", "--no-ext-diff", "--no-textconv",
+                      "--ignore-submodules=none", "--no-renames", "--name-status", "-z", live, base, "--")
+        fields = changes.split("\0")
+        if (fields[-1] or len(fields) < 3 or len(fields) % 2 != 1
+                or not all(map(_catalog_path, fields[1::2]))):
+            raise ValueError("Wait for dev deployment: non-catalog changes")
+    if git(repo, "ls-remote", "--exit-code", "origin", "refs/heads/dev").split() != [base, "refs/heads/dev"]:
+        raise ValueError("origin/dev changed during verification")
+    return commit
+
+
+def qa_versions(repo):
+    from general_delivery import github
+    from setup_workflow import git, repository_id
+
+    if repository_id(repo) != DOKI:
+        raise ValueError("Unexpected QA origin")
+    ref = "refs/heads/dev"
+
+    def head():
+        sha, branch = git(repo, "ls-remote", "--exit-code", "origin", ref, timeout=20).split()
+        if branch != ref:
+            raise ValueError("Unexpected QA ref")
+        return sha
+
+    tip = head()
+    live = github_version(deployment(), tip, lambda path: github({"repository": DOKI}, path))
+    if head() != tip:
+        raise ValueError("origin/dev changed during verification")
+    return dict(catalog_sha=tip, deployed_sha=live)
 
 
 def validate_results(data):
@@ -141,3 +211,12 @@ def verify_receipt(repo, base, proof, git):
         raise ValueError("Missing mandatory online E2E evidence")
     if proof["version"] != require_version(repo, base, git):
         raise ValueError("Stale online E2E evidence")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--qa-repo", required=True, type=Path)
+    try:
+        print(json.dumps(qa_versions(parser.parse_args().qa_repo)))
+    except (OSError, ValueError, RuntimeError, AttributeError, subprocess.SubprocessError):
+        parser.exit(1, "Cannot verify current dev deployment. Wait for deployment.\n")

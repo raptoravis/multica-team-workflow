@@ -706,15 +706,8 @@ class Installation(unittest.TestCase):
         self.addCleanup(api.workspace_id.set, None)
         self.addCleanup(api.profile.set, None)
         self.repo = Path(tmp.name).resolve() / "repo"
-        git(
-            ROOT,
-            "clone",
-            "--no-local",
-            "--depth",
-            "1",
-            git(ROOT, "rev-parse", "--show-toplevel"),
-            str(self.repo),
-        )
+        from repo_fixture import clone_fixture
+        clone_fixture(self.repo)
         available = patch.object(provision, "issues", return_value=[])
         available.start()
         self.addCleanup(available.stop)

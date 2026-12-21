@@ -1,8 +1,8 @@
 {
   "README.md": {
     "selected_sha256": null,
-    "live_sha256": "0c1e57a60406aaa300fd94ddb1ef2b554ec47fadb1788b112a35a364a3bea14d",
-    "reason": "Operator documentation covers publisher preflight, the dev E2E gate, catalog deltas, mtw:[kind] issue titles with date-free QA sessions, QA deployment waits and finding snapshot coverage. Document merged Dev dispatch and branch CI polling, recovery and migration. Describe snapshot retries and sanitized failure diagnostics."
+    "live_sha256": "9ad92990dfb31e3b7c0c7444a52d208af6362df453eab9fc4021b9e0e4e8d9dd",
+    "reason": "Document receipt enforcement, orphan recovery, deployment checks, history checkpoints, direct runner integration, compact context and CI shards."
   },
   ".agents/skills/multica-team-workflow/templates/multica-qabot-runner.tmpl": {
     "selected_sha256": "9d5e0766314df01abd1bde4db5581d54ef0f71eb7085fb76e1e2ca2702ddc23a",
@@ -16,8 +16,8 @@
   },
   ".agents/skills/multica-team-workflow/templates/finding-intake.tmpl": {
     "selected_sha256": null,
-    "live_sha256": "59a02cb2d536f19a5f40ff6dd5af33c9aee5403d74c89b1472fbb1afccde64de",
-    "reason": "Shared instructions for deduplication and serialized issue creation. Document the mtw:[kind] issue title format."
+    "live_sha256": "e1a7a86a209cbcfaf732340a3ef7edb17de8e46b65d5da673b97e63c18e209dc",
+    "reason": "Shared instructions for deduplication and serialized issue creation. Document the mtw:[kind] issue title format. Clarify scheduled pause handling and safe error reporting."
   },
   ".agents/skills/multica-team-workflow/templates/multica-issuebot-intake.tmpl": {
     "selected_sha256": "29dd8e956b1f9c4147065bd849648cda188905f8879734f37b8e097955af9b36",
@@ -28,5 +28,10 @@
     "selected_sha256": "f8824b464ff231a1b017cb6b87b76da5dd83ad93f674350de82bba12322ab4f2",
     "live_sha256": "1572f7e33ef994b958087c95a207dda99d6316187cb6c91a3640ce9e7ba848eb",
     "reason": "Preserve the sanitized dispatch diagnostic on nonzero exit in the Multica Run."
+  },
+  ".agents/skills/multica-team-workflow/templates/issue-workspace.tmpl": {
+    "selected_sha256": "7feaf03aa782915685c7802b23747ff852ff4119b6f27f5f4b594d6bb0e3d63d",
+    "live_sha256": "d208bda115b6c4402e54e99e5cb6ab76b38d1e88fc99b3a86953cdd05329e5b0",
+    "reason": "Remove duplicate unconditional wake from the shared Dev and Review template. The role-specific completion hook remains conditional on dispatch_wake."
   }
 }

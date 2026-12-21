@@ -29,11 +29,31 @@ def arguments(value):
     return list(value or [])
 
 
+def general_directory(node):
+    if node.get("role") != "Generalbot" or node.get("engine") != "codex" or not node.get("instructions"):
+        return None
+    skill = Path(node["instructions"]).absolute()
+    if skill.name != "SKILL.md" or skill.parent.parent.name != "skills" or skill.resolve() != skill:
+        raise ValueError("Generalbot instruction path mismatch")
+    from general_followup import history_file
+    return history_file(skill.parents[2]).parent
+
+
+def record_args(folder):
+    # Multica launches codex app-server, which accepts config overrides but not --add-dir.
+    return ["-c", "sandbox_workspace_write.writable_roots=" + json.dumps([folder.as_posix()], ensure_ascii=False)]
+
+
 def runtime_arguments(node, current, runtime_id):
     existing = arguments((current or {}).get("custom_args"))
     # Chat input can come from a group. Do not grant the coding workers'
     # full-access Codex defaults to the intake agent.
     if node.get("role") in ("Issuebot", "Generalbot"):
+        folder = general_directory(node)
+        if folder:
+            flags = list(ISSUEBOT_WINDOWS_ARGS) if platform == "win32" else []
+            if existing in ([], flags, [*flags, "--add-dir", str(folder)], [*flags, *record_args(folder)]):
+                return [*flags, *record_args(folder)]
         if existing and existing != ISSUEBOT_WINDOWS_ARGS:
             if current.get("runtime_id") != runtime_id:
                 raise ValueError(f"Check {node['role']} custom_args before switching Runtime")
@@ -289,6 +309,10 @@ def register(
             raise ValueError(f"节点 {name} 的注册信息与清单不匹配")
         current, environment_ready = snapshots[index]
         desired_args = runtime_arguments(node, current, runtime["id"])
+        if apply and general:
+            folder = general_directory(node)
+            if folder and desired_args[-2:] == record_args(folder):
+                folder.mkdir(exist_ok=True)
         node["custom_args"] = desired_args
         args_changed = bool(current and arguments(current.get("custom_args")) != desired_args)
         arg_flags = ["--custom-args", json.dumps(desired_args)] if args_changed or (not current and desired_args) else []
